@@ -7,9 +7,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="/home/arduino/ArduinoApps/smart-goggles"
-SKETCH_FILES=(sketch/sketch.ino sketch/sketch.yaml sketch/compass_math.h sketch/gps_nmea.h sketch/touch_input.h)
+SKETCH_FILES=(sketch/sketch.ino sketch/sketch.yaml sketch/compass_math.h sketch/gps_nmea.h sketch/touch_input.h sketch/oled_font_ko.h)
 PY_FILES=(main.py config.py navigation.py bridge_interface.py compass_calibration.py
-          wifi_display.py touch_menu.py web_admin.py web_admin.html qrcodegen.py)
+          wifi_display.py touch_menu.py oled_canvas.py oled_screens.py web_admin.py web_admin.html qrcodegen.py)
 WITH_WIFI=1
 [ "${1:-}" = "--no-wifi" ] && WITH_WIFI=0
 
@@ -21,6 +21,8 @@ echo "▶ 파일 복사"
 adb shell "mkdir -p $APP/sketch $APP/python $APP/run"
 for f in "${SKETCH_FILES[@]}"; do [ -f "$f" ] && adb push "$f" "$APP/sketch/" >/dev/null; done
 for f in "${PY_FILES[@]}"; do adb push "$f" "$APP/python/" >/dev/null; done
+adb shell "mkdir -p $APP/python/fonts"
+adb push fonts/. "$APP/python/fonts/" >/dev/null                 # 한글 OLED 글꼴 (갈무리, SIL OFL 1.1)
 adb push deploy/app.yaml "$APP/app.yaml" >/dev/null
 
 if [ "$WITH_WIFI" = 1 ]; then

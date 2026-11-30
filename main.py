@@ -33,7 +33,7 @@ import navigation
 from compass_calibration import CALIBRATION_PATH, apply_calibration
 from wifi_display import WifiDisplay
 from web_admin import WebAdmin, parse_compass, parse_nav
-from touch_menu import MenuActions, TouchMenu, ascii_label, format_info_pages
+from touch_menu import MenuActions, TouchMenu, format_info_pages
 
 # Arduino app_utils 및 Bridge 로드 (실제 하드웨어 우선, 미지원 환경에서는 Mock 제공)
 try:
@@ -541,7 +541,7 @@ class GoggleActions(MenuActions):
     def admin_qr(self) -> None:
         """지금 휴대폰이 닿을 수 있는 주소로 관리 화면 접속 QR을 띄움"""
         if self.admin is None:
-            self.display.notify(("ADMIN", "NOT AVAILABLE", ""), seconds=4)
+            self.display.notify(("관리 화면", "사용할 수 없음", "앱 로그를 확인하세요"), seconds=4)
             return
         wifi = self.display.read_state() or {}
         if wifi.get("mode") in ("setup", "connecting"):
@@ -549,14 +549,14 @@ class GoggleActions(MenuActions):
         else:
             host = wifi.get("ip") or os.environ.get("HOST_IP", "")
         if not host:
-            self.display.notify(("ADMIN", "NO WIFI", "MENU > WIFI SETUP"), seconds=5)
+            self.display.notify(("관리 화면", "Wi-Fi 연결 없음", "메뉴 → Wi-Fi 설정"), seconds=5)
             return
-        self.display.show_qr(self.admin.pairing_url(host), ("ADMIN", "SCAN TO", "OPEN"), config.ADMIN_QR_SHOW_S)
+        self.display.show_qr(self.admin.pairing_url(host), ("관리 화면", "촬영", "카메라로 찍기"), config.ADMIN_QR_SHOW_S)
 
     def courses(self) -> List[str]:
         if self.admin is None:
             return []
-        return [ascii_label(c["name"], f"COURSE {i + 1}") for i, c in enumerate(self.admin.courses.load())]
+        return [c["name"] for c in self.admin.courses.load()]
 
     def set_course(self, index: int) -> bool:
         return self.admin is not None and self.admin.go_course(index)[0]

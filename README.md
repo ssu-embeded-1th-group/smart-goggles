@@ -117,6 +117,7 @@ Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](
 
 - **Wi-Fi 자동 연결·설정 모드** (`wifi/goggles_wifi.py`, 보드 호스트의 systemd user 서비스): 저장된 Wi-Fi(시연용 핫스팟 등)에 자동 연결하고, 없으면 설정용 Wi-Fi `SG-SETUP-xxxx`를 열어 OLED에 접속 QR을 띄웁니다. 휴대폰으로 QR을 찍고 설정 페이지에서 핫스팟 이름·비밀번호를 넣으면 고글이 그 Wi-Fi로 옮겨 갑니다.
 - **관리 화면** (`web_admin.py`, `http://<고글 IP>`): 메뉴의 `ADMIN QR`을 휴대폰으로 찍어 접속(일회용 코드 → 12시간 세션). 실시간 지도, GPS·나침반·Wi-Fi 상태, **지도를 탭해 목적지 설정**(재시작 뒤에도 유지), **데모 코스 저장·선택**, Wi-Fi 설정 모드 시작.
+- **한글 화면**: 메뉴·안내·QR 화면은 Linux가 갈무리 글꼴(SIL OFL 1.1, `fonts/`)로 그려 바뀐 부분만 MCU로 보내고(`oled_canvas.py`, `oled_screens.py`), 길안내 화면은 Linux 없이도 동작하도록 MCU가 직접 그립니다(`sketch/oled_font_ko.h`). 펌웨어 문구를 바꾸면 `python3 tools/build_mcu_font.py`를 실행하세요.
 - **보드 배포**: `deploy/deploy.sh` 한 번으로 펌웨어·Python·Wi-Fi 서비스·`app.yaml`(포트 80)을 보냅니다. 보드의 목적지·코스·나침반 보정·CSV·로그는 건드리지 않습니다.
 
 ---

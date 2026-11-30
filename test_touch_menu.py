@@ -11,10 +11,11 @@ import tempfile
 import unittest
 
 from bridge_interface import MockBridge
-from touch_menu import (HINT, MENU_IDLE_S, VIEW_IDLE_S, MenuActions, TouchMenu, ascii_label,
-                        format_info_pages, parse_touch)
+from oled_screens import render
+from test_oled_canvas import FakeMcu
+from touch_menu import HINT, MENU_IDLE_S, VIEW_IDLE_S, MenuActions, TouchMenu, format_info_pages, parse_touch
 from web_admin import CourseStore, MAX_COURSES
-from wifi_display import FLAG_FORCE, WifiDisplay
+from wifi_display import WifiDisplay
 
 
 class Clock:
@@ -29,7 +30,7 @@ class FakeActions(MenuActions):
     def __init__(self):
         self.calls = []
         self.mode = "online"
-        self.course_names = ["CAMPUS GATE", "LIBRARY"]
+        self.course_names = ["정문 앞", "중앙도서관"]
         self.course_ok = True
 
     def admin_qr(self):
@@ -47,7 +48,7 @@ class FakeActions(MenuActions):
         return True
 
     def info_pages(self):
-        return [("WIFI", "SG-DEMO", "10.0.0.5"), ("GPS FIX", "SAT 9/14 CN0 42", "HDOP 0.9")]
+        return [("Wi-Fi 연결됨", "SG-DEMO", "10.0.0.5"), ("GPS 위치 확정", "위성 9/14 · 신호 42", "HDOP 0.9")]
 
     def wifi_mode(self):
         return self.mode
@@ -64,9 +65,8 @@ class MenuTestBase(unittest.TestCase):
         self.counts = [0, 0, 0, 0, 0, 0]           # pressed, held, taps, doubles, longs, holds
         self.bridge = MockBridge()
         self.bridge.set_handler("read_touch", lambda: ",".join(map(str, self.counts)))
-        self.bridge.set_handler("oled_overlay", lambda *a: True)
-        self.bridge.set_handler("oled_overlay_clear", lambda: True)
-        self.display = WifiDisplay(self.bridge, os.path.join(self.dir, "none.json"), clock=self.clock)
+        self.mcu = FakeMcu()
+        self.display = WifiDisplay(self.mcu, os.path.join(self.dir, "none.json"), clock=self.clock)
         self.actions = FakeActions()
         self.menu = TouchMenu(self.bridge, self.display, self.actions, clock=self.clock)
         self.menu.poll()                           # 첫 poll은 기준값만 잡음
@@ -85,9 +85,12 @@ class MenuTestBase(unittest.TestCase):
     def screen(self):
         return self.menu.render()
 
+    def item(self):
+        return self.screen()[3]
+
     def go_to(self, label):
         for _ in range(10):
-            if self.screen()[0] == label:
+            if self.item() == label:
                 return
             self.touch("tap")
         self.fail(f"메뉴에 {label}이 없음")
@@ -101,15 +104,15 @@ class TestMenuNavigation(MenuTestBase):
         self.assertGreater(self.display.status_until, self.clock())
         self.touch("double")
         self.assertTrue(self.menu.is_open)
-        self.assertEqual(self.screen(), ("ADMIN QR", "1/6 MENU", HINT))
+        self.assertEqual(self.screen(), ("menu", "메뉴", "1/6", "관리 화면 QR", HINT))
 
     def test_tap_cycles_and_wraps(self):
         self.touch("double")
         labels = []
         for _ in range(7):
-            labels.append(self.screen()[0])
+            labels.append(self.item())
             self.touch("tap")
-        self.assertEqual(labels, ["ADMIN QR", "COURSES", "VIBRATION", "SYSTEM INFO", "WIFI SETUP", "CLOSE", "ADMIN QR"])
+        self.assertEqual(labels, ["관리 화면 QR", "데모 코스", "진동 시험", "시스템 정보", "Wi-Fi 설정", "닫기", "관리 화면 QR"])
 
     def test_hold_runs_item_and_closes(self):
         self.touch("double")
@@ -119,64 +122,64 @@ class TestMenuNavigation(MenuTestBase):
 
     def test_double_goes_back_then_closes(self):
         self.touch("double")
-        self.go_to("VIBRATION")
+        self.go_to("진동 시험")
         self.touch("hold")
-        self.assertEqual(self.screen()[1], "1/4 VIBRATION")
+        self.assertEqual(self.screen()[1:3], ("진동 시험", "1/4"))
         self.touch("double")
-        self.assertEqual(self.screen()[0], "VIBRATION")
+        self.assertEqual(self.item(), "진동 시험")
         self.touch("double")
         self.assertFalse(self.menu.is_open)
 
     def test_vibration_items_stay_in_menu(self):
         self.touch("double")
-        self.go_to("VIBRATION")
+        self.go_to("진동 시험")
         self.touch("hold")
-        self.touch("hold")                          # LEFT
+        self.touch("hold")                          # 왼쪽
         self.touch("tap")
-        self.touch("hold")                          # RIGHT
+        self.touch("hold")                          # 오른쪽
         self.assertEqual(self.actions.calls, [("vibrate", "LEFT"), ("vibrate", "RIGHT")])
         self.assertTrue(self.menu.is_open)
-        self.go_to("BACK")
+        self.go_to("뒤로")
         self.touch("hold")
-        self.assertEqual(self.screen()[0], "VIBRATION")
+        self.assertEqual(self.item(), "진동 시험")
 
     def test_course_selection(self):
         self.touch("double")
-        self.go_to("COURSES")
+        self.go_to("데모 코스")
         self.touch("hold")
-        self.assertEqual(self.screen()[0], "CAMPUS GATE")
+        self.assertEqual(self.item(), "정문 앞")             # 한글 코스 이름이 그대로 보임
         self.touch("tap")
         self.touch("hold")
         self.assertEqual(self.actions.calls, [("course", 1)])
         self.assertFalse(self.menu.is_open)
-        self.assertEqual(self.display.notice, ("COURSE SET", "LIBRARY", "GUIDING NOW"))
+        self.assertEqual(self.display.notice, ("코스 설정됨", "중앙도서관", "안내를 시작합니다"))
 
     def test_no_courses_explains_how_to_add(self):
         self.actions.course_names = []
         self.touch("double")
-        self.go_to("COURSES")
+        self.go_to("데모 코스")
         self.touch("hold")
         self.touch("hold")
-        self.assertEqual(self.display.notice[0], "NO COURSES")
+        self.assertEqual(self.display.notice[0], "코스 없음")
 
     def test_system_info_pages(self):
         self.touch("double")
-        self.go_to("SYSTEM INFO")
+        self.go_to("시스템 정보")
         self.touch("hold")
-        self.assertEqual(self.screen(), ("WIFI", "SG-DEMO", "10.0.0.5"))
+        self.assertEqual(self.screen(), ("text", "Wi-Fi 연결됨", "SG-DEMO", "10.0.0.5", "1/2"))
         self.touch("tap")
-        self.assertEqual(self.screen()[0], "GPS FIX")
+        self.assertEqual(self.screen()[1], "GPS 위치 확정")
         self.touch("hold")                          # 정보 화면에서 누르기 = 뒤로
-        self.assertEqual(self.screen()[0], "SYSTEM INFO")
+        self.assertEqual(self.item(), "시스템 정보")
 
     def test_wifi_item_follows_wifi_mode(self):
         self.touch("double")
-        self.go_to("WIFI SETUP")
+        self.go_to("Wi-Fi 설정")
         self.touch("hold")
         self.assertEqual(self.actions.calls, [("wifi", "setup")])
         self.actions.mode = "setup"
         self.touch("double")
-        self.go_to("WIFI CANCEL")
+        self.go_to("Wi-Fi 설정 취소")
         self.touch("hold")
         self.assertEqual(self.actions.calls[-1], ("wifi", "cancel"))
 
@@ -186,7 +189,7 @@ class TestMenuNavigation(MenuTestBase):
         self.menu.poll()
         self.assertFalse(self.menu.is_open)
         self.touch("double")
-        self.go_to("SYSTEM INFO")
+        self.go_to("시스템 정보")
         self.touch("hold")
         self.clock.t += MENU_IDLE_S + 1             # 정보 화면은 더 오래 유지
         self.menu.poll()
@@ -206,7 +209,7 @@ class TestAccidentalInput(MenuTestBase):
 
     def test_holding_past_5s_after_menu_action_does_not_toggle_wifi(self):
         self.touch("double")
-        self.go_to("CLOSE")
+        self.go_to("닫기")
         self.touch("hold", keep_pressed=True)       # 메뉴 닫기 실행, 손은 아직 누르는 중
         self.touch("long", keep_pressed=True)       # 그대로 5초까지 누름
         self.assertEqual(self.actions.calls, [])
@@ -235,30 +238,25 @@ class TestAccidentalInput(MenuTestBase):
 
 class TestDisplayPriority(MenuTestBase):
 
-    def sent(self):
-        return [c[1] for c in self.bridge.call_history if c[0] == "oled_overlay"]
-
     def test_menu_is_forced_over_guidance_and_hides_admin_qr(self):
-        self.display.show_qr("http://172.30.1.8/p/ABCDEFGH", ("ADMIN", "SCAN TO", "OPEN"), 30)
+        self.display.show_qr("http://172.30.1.8/p/ABCDEFGH", ("관리 화면", "촬영", "카메라로 찍기"), 30)
         self.touch("double")
         self.display.update()
-        frame = self.sent()[-1]
-        self.assertEqual(frame[2], "ADMIN QR")
-        self.assertEqual(frame[6], FLAG_FORCE)       # 길안내 중에도 보임
-        self.assertIsNone(self.display.extra_qr)     # 메뉴를 열면 떠 있던 QR은 닫힘
+        self.assertEqual(self.mcu.active, render(self.screen()))   # MCU에 메뉴 화면이 그대로 들어감
+        self.assertTrue(self.mcu.force)                            # 길안내 중에도 보임
+        self.assertIsNone(self.display.extra_qr)                   # 메뉴를 열면 떠 있던 QR은 닫힘
 
     def test_notice_beats_menu(self):
         self.touch("double")
-        self.display.notify(("COURSE SET", "X", ""), 4)
-        self.display.update()
-        self.assertEqual(self.sent()[-1][2], "COURSE SET")
+        self.display.notify(("코스 설정됨", "정문", ""), 4)
+        self.assertEqual(self.display.frame(None)[0][1], "코스 설정됨")
 
     def test_closed_menu_clears_overlay(self):
         self.touch("double")
         self.display.update()
         self.touch("double")                         # 닫기
         self.display.update()
-        self.assertEqual(self.bridge.call_history[-1][0], "oled_overlay_clear")
+        self.assertEqual(self.mcu.calls[-1][0], "oled_canvas_clear")
 
 
 class TestCoursesAndLabels(unittest.TestCase):
@@ -289,22 +287,22 @@ class TestCoursesAndLabels(unittest.TestCase):
             f.write("{broken")
         self.assertEqual(self.store.load(), [])
 
-    def test_ascii_label_for_oled(self):
-        self.assertEqual(ascii_label("campus gate", "COURSE 1"), "CAMPUS GATE")
-        self.assertEqual(ascii_label("정문", "COURSE 1"), "COURSE 1")
-        self.assertEqual(ascii_label("", "COURSE 2"), "COURSE 2")
-
     def test_info_pages_fit_oled(self):
+        from oled_canvas import font
         pages = format_info_pages(
             {"mode": "online", "ssid": "A-VERY-LONG-HOTSPOT-NAME-123", "ip": "192.168.100.200"},
             {"link": "WEAK_FIX", "sats_used": 3, "sats_view": 12, "best_cn0": 35, "hdop": 6.25},
             {"state": "NO_HEADING", "distance": 1234.5, "heading": None, "bearing": 87.0},
             {"magnetic": 10.0, "true": None, "calibrated": False})
-        self.assertEqual(len(pages), 4)
-        self.assertTrue(all(len(line) <= 21 for page in pages for line in page))
-        self.assertEqual(pages[2][1], "DIST 1.23 KM")
-        self.assertEqual(pages[3][1], "NOT CALIBRATED")
-
+        self.assertEqual([p[0] for p in pages], ["Wi-Fi 연결됨", "GPS 위치 약함", "길안내 방향 모름", "나침반"])
+        self.assertEqual(pages[2][1], "남은 거리 1.23 km")
+        self.assertEqual(pages[3][1], "보정 안 됨")
+        title, body = font("galmuri11-bold"), font("galmuri11")
+        for page in pages:                           # 긴 Wi-Fi 이름만 말줄임, 나머지는 화면 폭 안
+            self.assertLessEqual(title.width(page[0]), 128)
+            if "HOTSPOT" not in page[1]:
+                self.assertLessEqual(body.width(page[1]), 128, page[1])
+            render(("text",) + page + ("",))
 
 if __name__ == "__main__":
     unittest.main()
