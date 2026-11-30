@@ -13,13 +13,13 @@ touch_menu.py - 터치센서 하나로 쓰는 OLED 메뉴 (앱 컨테이너에�
     두 번 톡톡  뒤로 (맨 위면 닫기)
     10초 동안 입력이 없으면 닫힘 (정보 화면은 20초)
 
-메뉴 (OLED 글꼴이 영문만 지원해 항목 이름은 영문 대문자)
-  ADMIN QR     관리 화면 접속 QR
-  COURSES      저장된 데모 코스로 목적지 바꾸기 (관리 화면에서 저장)
-  VIBRATION    왼쪽·오른쪽·양쪽 진동 시험
-  SYSTEM INFO  Wi-Fi / GPS / 길안내 / 나침반 정보 (탭으로 넘김)
-  WIFI SETUP   Wi-Fi 설정 모드 켜기 (설정 중이면 WIFI CANCEL)
-  CLOSE
+메뉴 (화면은 oled_screens.py가 한글로 그림)
+  관리 화면 QR   휴대폰 관리 화면 접속 QR
+  데모 코스      저장된 코스로 목적지 바꾸기 (관리 화면에서 저장)
+  진동 시험      왼쪽·오른쪽·양쪽
+  시스템 정보    Wi-Fi / GPS / 길안내 / 나침반 (탭으로 넘김)
+  Wi-Fi 설정     설정 모드 켜기 (설정 중이면 "Wi-Fi 설정 취소")
+  닫기
 """
 
 import logging
@@ -28,16 +28,21 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 Lines = Tuple[str, str, str]
+Frame = Tuple[str, ...]
 logger = logging.getLogger("SmartGoggles")
 
 MENU_IDLE_S = 10.0
 VIEW_IDLE_S = 20.0
-HINT = "TAP:NEXT HOLD:OK"
+HINT = "탭 다음 · 1초 선택"
+LINK_KO = {"FIX": "위치 확정", "WEAK_FIX": "위치 약함", "NO_FIX": "위성 찾는 중", "GARBLED": "데이터 오류",
+           "NO_SIGNAL": "신호 없음"}
+STATE_KO = {"GUIDE": "안내 중", "ARRIVED": "도착", "NO_HEADING": "방향 모름", "NO_FIX": "위치 없음",
+            "CAL": "보정 중", "IMU_ERR": "IMU 오류"}
 
 
 @dataclass
 class Item:
-    label: str                                              # OLED에 크게 보이는 이름 (10자 이하가 보기 좋음)
+    label: str                                              # OLED에 크게 보이는 이름 (한글 10자 이하)
     action: Optional[Callable[[], None]] = None             # 실행하면 메뉴를 닫음
     children: Optional[Callable[[], List["Item"]]] = None   # 하위 메뉴 (들어갈 때마다 새로 만듦)
     pages: Optional[Callable[[], List[Lines]]] = None       # 정보 화면 (탭으로 넘김)
@@ -105,48 +110,48 @@ class TouchMenu:
         a = self.actions
         setup = a.wifi_mode() in ("setup", "connecting")
         return [
-            Item("ADMIN QR", action=a.admin_qr),
-            Item("COURSES", children=self.course_items),
-            Item("VIBRATION", children=lambda: [
-                Item("LEFT", action=lambda: self._vibrate("LEFT"), stay=True),
-                Item("RIGHT", action=lambda: self._vibrate("RIGHT"), stay=True),
-                Item("BOTH", action=lambda: self._vibrate("BOTH"), stay=True),
-                Item("BACK", action=self.back, stay=True),
+            Item("관리 화면 QR", action=a.admin_qr),
+            Item("데모 코스", children=self.course_items),
+            Item("진동 시험", children=lambda: [
+                Item("왼쪽", action=lambda: self._vibrate("LEFT"), stay=True),
+                Item("오른쪽", action=lambda: self._vibrate("RIGHT"), stay=True),
+                Item("양쪽", action=lambda: self._vibrate("BOTH"), stay=True),
+                Item("뒤로", action=self.back, stay=True),
             ]),
-            Item("SYSTEM INFO", pages=a.info_pages),
-            Item("WIFI CANCEL" if setup else "WIFI SETUP", action=self._wifi_cancel if setup else self._wifi_setup),
-            Item("CLOSE", action=lambda: None),
+            Item("시스템 정보", pages=a.info_pages),
+            Item("Wi-Fi 설정 취소" if setup else "Wi-Fi 설정", action=self._wifi_cancel if setup else self._wifi_setup),
+            Item("닫기", action=lambda: None),
         ]
 
     def course_items(self) -> List[Item]:
         names = self.actions.courses()
         if not names:
-            return [Item("NO COURSES", action=lambda: self.display.notify(("NO COURSES", "SAVE ONE IN", "ADMIN PAGE"), 4)),
-                    Item("BACK", action=self.back, stay=True)]
-        items = [Item(name[:21], action=(lambda i=i, n=name: self._set_course(i, n))) for i, name in enumerate(names)]
-        return items + [Item("BACK", action=self.back, stay=True)]
+            return [Item("코스 없음", action=lambda: self.display.notify(("코스 없음", "관리 화면에서", "코스를 저장하세요"), 4)),
+                    Item("뒤로", action=self.back, stay=True)]
+        items = [Item(name, action=(lambda i=i, n=name: self._set_course(i, n))) for i, name in enumerate(names)]
+        return items + [Item("뒤로", action=self.back, stay=True)]
 
     # ── 동작 ──
     def _vibrate(self, side: str) -> None:
         if not self.actions.vibrate(side):
-            self.display.notify(("VIBRATION", "FAILED", ""), 3)
+            self.display.notify(("진동 시험", "실패했습니다", ""), 3)
 
     def _set_course(self, index: int, name: str) -> None:
         ok = self.actions.set_course(index)
-        self.display.notify(("COURSE SET", name[:21], "GUIDING NOW") if ok else ("COURSE", "NOT SET", "CHECK APP LOG"), 4)
+        self.display.notify(("코스 설정됨", name, "안내를 시작합니다") if ok else ("코스 설정 실패", name, "앱 로그를 확인하세요"), 4)
 
     def _wifi_setup(self) -> None:
         self.actions.wifi_request("setup")
-        self.display.notify(("WIFI SETUP", "STARTING", "PLEASE WAIT"), until_mode="setup")
+        self.display.notify(("Wi-Fi 설정", "설정 모드로 바꾸는 중", "잠시 기다려 주세요"), until_mode="setup")
 
     def _wifi_cancel(self) -> None:
         self.actions.wifi_request("cancel")
-        self.display.notify(("WIFI SETUP", "CANCELLED", ""), 4)
+        self.display.notify(("Wi-Fi 설정", "취소했습니다", "저장된 Wi-Fi로 돌아갑니다"), 4)
 
     def open(self) -> None:
         self.display.hide_qr()
         self.view = None
-        self.stack = [Level("MENU", self.root_items())]
+        self.stack = [Level("메뉴", self.root_items())]
 
     def close(self) -> None:
         self.stack = []
@@ -166,7 +171,7 @@ class TouchMenu:
         if item.children is not None:
             self.stack.append(Level(item.label, item.children()))
         elif item.pages is not None:
-            pages = item.pages() or [("NO INFO", "", "")]
+            pages = item.pages() or [("정보 없음", "", "")]
             self.view = View(pages)
         elif item.action is not None:
             stay = item.stay
@@ -231,17 +236,17 @@ class TouchMenu:
         return events
 
     # ── 화면 ──
-    def render(self) -> Optional[Lines]:
+    def render(self) -> Optional[Frame]:
+        """oled_screens 화면 튜플 (메뉴가 닫혀 있으면 None)"""
         if self.view is not None:
             page = self.view.pages[self.view.index]
-            if len(self.view.pages) > 1 and not page[2]:
-                return (page[0], page[1], f"{self.view.index + 1}/{len(self.view.pages)} TAP:NEXT")
-            return page
+            corner = f"{self.view.index + 1}/{len(self.view.pages)}" if len(self.view.pages) > 1 else ""
+            return ("text",) + tuple(page) + (corner,)
         if not self.stack:
             return None
         level = self.stack[-1]
         item = level.items[level.index]
-        return (item.label, f"{level.index + 1}/{len(level.items)} {level.title}"[:21], HINT)
+        return ("menu", level.title, f"{level.index + 1}/{len(level.items)}", item.label, HINT)
 
     def describe(self) -> str:
         if self.view is not None:
@@ -252,35 +257,32 @@ class TouchMenu:
         return "닫힘"
 
 
-def ascii_label(name: str, fallback: str) -> str:
-    """OLED 글꼴(영문)로 보일 이름: 영문·숫자만이면 그대로, 아니면 fallback"""
-    cleaned = name.strip().upper()
-    return cleaned[:21] if cleaned and all(32 <= ord(c) < 127 for c in cleaned) else fallback
-
-
 def format_info_pages(wifi: Optional[dict], gps: Optional[dict], nav: Optional[dict],
                       compass: Optional[dict]) -> List[Lines]:
-    """SYSTEM INFO 화면 (각 줄 21자 이하)"""
+    """시스템 정보 화면 (제목 / 본문 / 아랫줄)"""
     pages: List[Lines] = []
     if wifi and wifi.get("mode") == "online":
-        pages.append(("WIFI", str(wifi.get("ssid", ""))[:21], str(wifi.get("ip", ""))))
+        pages.append(("Wi-Fi 연결됨", str(wifi.get("ssid", "")), str(wifi.get("ip", ""))))
+    elif wifi and wifi.get("mode") in ("setup", "connecting"):
+        pages.append(("Wi-Fi 설정 중", str(wifi.get("target_ssid", "")) or "설정용 Wi-Fi 열림", ""))
     else:
-        pages.append(("WIFI", str((wifi or {}).get("mode", "NO SERVICE")).upper()[:21], ""))
+        pages.append(("Wi-Fi 끊김", "메뉴 → Wi-Fi 설정", ""))
     if gps:
         hdop = f"{gps['hdop']:.1f}" if gps.get("hdop") is not None and gps["hdop"] < 50 else "--"
-        pages.append((f"GPS {gps['link']}"[:21], f"SAT {gps['sats_used']}/{gps['sats_view']} CN0 {gps['best_cn0']}",
-                      f"HDOP {hdop}"))
+        pages.append((f"GPS {LINK_KO.get(gps['link'], gps['link'])}",
+                      f"위성 {gps['sats_used']}/{gps['sats_view']} · 신호 {gps['best_cn0']}", f"HDOP {hdop}"))
     else:
-        pages.append(("GPS", "NO STATUS", ""))
+        pages.append(("GPS", "상태를 알 수 없음", ""))
     if nav:
         dist = nav.get("distance")
-        dist_text = "--" if dist is None else (f"{dist / 1000:.2f} KM" if dist >= 1000 else f"{dist:.0f} M")
-        heading = "--" if nav.get("heading") is None else f"{nav['heading']:.0f}"
-        bearing = "--" if nav.get("bearing") is None else f"{nav['bearing']:.0f}"
-        pages.append((f"NAV {nav.get('state', '')}"[:21], f"DIST {dist_text}", f"HDG {heading} BRG {bearing}"))
+        dist_text = "--" if dist is None else (f"{dist / 1000:.2f} km" if dist >= 1000 else f"{dist:.0f} m")
+        heading = "--" if nav.get("heading") is None else f"{nav['heading']:.0f}°"
+        bearing = "--" if nav.get("bearing") is None else f"{nav['bearing']:.0f}°"
+        pages.append((f"길안내 {STATE_KO.get(nav.get('state', ''), nav.get('state', ''))}",
+                      f"남은 거리 {dist_text}", f"방향 {heading} · 목표 {bearing}"))
     if compass:
         if compass.get("true") is not None:
-            pages.append(("COMPASS", f"TRUE {compass['true']:.0f}", "CALIBRATED"))
+            pages.append(("나침반", f"진북 {compass['true']:.0f}°", "보정됨"))
         else:
-            pages.append(("COMPASS", "NOT CALIBRATED", ""))
+            pages.append(("나침반", "보정 안 됨", "compass_calibration.py"))
     return pages

@@ -21,9 +21,10 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, "wifi"))
 
 import goggles_wifi as gw          # noqa: E402
-import qrcodegen                   # noqa: E402
 from bridge_interface import MockBridge          # noqa: E402
-from wifi_display import WifiDisplay, decode_bits, encode_qr, CYCLE_S, ONLINE_SHOW_S, STALE_S   # noqa: E402
+from wifi_display import WifiDisplay, CYCLE_S, ONLINE_SHOW_S, STALE_S   # noqa: E402
+from oled_screens import render                    # noqa: E402
+from test_oled_canvas import FakeMcu               # noqa: E402
 
 
 class FakeClock:
@@ -341,33 +342,16 @@ class TestWifiService(unittest.TestCase):
         self.assertEqual(snap["ap"]["url"], f"http://{gw.AP_IP}:{gw.PORTAL_PORT}/")
 
 
-def msgpack_pack(value) -> bytes:
-    """MessagePack 인코딩 (정수·문자열·배열만, 요청 크기 확인용)"""
-    if isinstance(value, int):
-        if 0 <= value < 128:
-            return bytes([value])
-        return b"\xcd" + value.to_bytes(2, "big") if value < 65536 else b"\xce" + value.to_bytes(4, "big")
-    if isinstance(value, str):
-        data = value.encode("utf-8")
-        if len(data) < 32:
-            return bytes([0xA0 | len(data)]) + data
-        return (b"\xd9" + bytes([len(data)]) if len(data) < 256 else b"\xda" + len(data).to_bytes(2, "big")) + data
-    if isinstance(value, list):
-        return bytes([0x90 | len(value)]) + b"".join(msgpack_pack(v) for v in value)
-    raise TypeError(value)
-
-
 class TestWifiDisplay(unittest.TestCase):
+    """화면 선택 규칙 (실제 그림·전송은 test_oled_canvas에서 확인)"""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.path = os.path.join(self.dir, "wifi_state.json")
-        self.bridge = MockBridge()
-        self.bridge.set_handler("oled_overlay", lambda *a: True)
-        self.bridge.set_handler("oled_overlay_clear", lambda: True)
+        self.mcu = FakeMcu()
         self.clock = FakeClock()
         self.wall = [1_800_000_000.0]
-        self.display = WifiDisplay(self.bridge, self.path, clock=self.clock, wall_clock=lambda: self.wall[0])
+        self.display = WifiDisplay(self.mcu, self.path, clock=self.clock, wall_clock=lambda: self.wall[0])
 
     def write(self, mode, **extra):
         state = {"mode": mode, "ssid": "", "ip": "", "target_ssid": "", "updated": self.wall[0],
@@ -377,40 +361,25 @@ class TestWifiDisplay(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(state, f)
 
-    def overlays(self):
-        return [c[1] for c in self.bridge.call_history if c[0] == "oled_overlay"]
+    def current(self):
+        return self.display.frame(self.display.read_state())
 
-    def test_qr_encoding_round_trip_matches_library(self):
-        payload = "WIFI:T:WPA;S:SG-SETUP-AB12;P:abcdefghjk;;"
-        size, b64_bits = encode_qr(payload)
-        self.assertIn(size, (21, 25, 29))
-        self.assertEqual(len(b64_bits), ((size * size + 7) // 8 + 2) // 3 * 4)
-        reference = qrcodegen.QrCode.encode_segments(qrcodegen.QrSegment.make_segments(payload),
-                                                     qrcodegen.QrCode.Ecc.LOW, 1, 3, -1, True)
-        grid = decode_bits(size, b64_bits)
-        self.assertTrue(all(grid[y][x] == reference.get_module(x, y) for y in range(size) for x in range(size)))
-        with self.assertRaises(ValueError):
-            encode_qr("x" * 80)                           # OLED에 칸당 2px로 그릴 수 없는 크기
+    def shows(self):
+        return [c for c in self.mcu.calls if c[0] == "oled_canvas_show"]
 
-    def test_bridge_request_fits_mcu_buffer(self):
-        """실기에서 발견: MCU의 Bridge 요청 버퍼는 256바이트. 가장 긴 Wi-Fi QR 요청도 들어가야 함"""
-        # 서비스가 만드는 형식(SSID "SG-SETUP-XXXX" 13자, 비밀번호 10자)보다 비밀번호를 6자 길게 잡아 여유 확인
-        payload = gw.wifi_qr_payload("SG-SETUP-ABCD", "p" * 16)
-        size, b64_bits = encode_qr(payload)
-        request = msgpack_pack([0, 1, "oled_overlay", [size, b64_bits, "WIFI SETUP", "1/2 SCAN", "TO JOIN", 3000]])
-        self.assertLessEqual(len(request), 256)
-
-    def test_setup_alternates_wifi_and_page_qr(self):
+    def test_setup_alternates_wifi_and_page_qr_without_covering_guidance(self):
         self.write("setup")
-        self.clock.t = CYCLE_S * 10                        # 1/2 구간
+        self.clock.t = CYCLE_S * 10
+        frame, force = self.current()
+        self.assertEqual(frame[:2], ("qr", "WIFI:T:WPA;S:SG-SETUP-AB12;P:abcdefghjk;;"))
+        self.assertEqual(frame[3], "1/2")
+        self.assertFalse(force)                             # 자동으로 뜬 화면은 길안내를 가리지 않음
+        self.clock.t = CYCLE_S * 11 + 0.5
+        frame, _ = self.current()
+        self.assertEqual(frame[:2], ("qr", "http://10.42.0.1:8080/"))
+        self.assertEqual(frame[3], "2/2")
         self.display.update()
-        self.clock.t = CYCLE_S * 11 + 0.5                  # 2/2 구간
-        self.display.update()
-        first, second = self.overlays()
-        self.assertEqual(first[2:5], ("WIFI SETUP", "1/2 SCAN", "TO JOIN"))
-        self.assertEqual(second[2:5], ("WIFI SETUP", "2/2 SCAN", "OPEN PAGE"))
-        self.assertNotEqual(first[1], second[1])
-        self.assertEqual(first[5], 3000)
+        self.assertEqual(render(frame), self.mcu.active)    # MCU에 실제로 그 화면이 들어감
 
     def test_same_frame_is_not_resent_every_loop(self):
         self.write("setup")
@@ -418,40 +387,52 @@ class TestWifiDisplay(unittest.TestCase):
         for _ in range(3):
             self.display.update()
             self.clock.advance(0.3)
-        self.assertEqual(len(self.overlays()), 1)
+        self.assertEqual(len(self.shows()), 1)
         self.clock.advance(1.0)
         self.display.update()
-        self.assertEqual(len(self.overlays()), 2)          # ttl이 끝나기 전에 다시 보냄
+        self.assertEqual(len(self.shows()), 2)              # ttl이 끝나기 전에 다시 보냄 (바뀐 바이트는 없음)
 
     def test_online_message_only_after_transition(self):
         self.write("online", ssid="SG-DEMO", ip="10.70.1.5")
-        self.display.update()                              # 처음부터 online이면 표시 안 함
-        self.assertEqual(self.overlays(), [])
+        self.assertIsNone(self.current())                   # 처음부터 online이면 표시 안 함
         self.write("connecting", target_ssid="SG-DEMO")
-        self.display.update()
-        self.assertEqual(self.overlays()[-1][2:5], ("WIFI", "SG-DEMO", "CONNECTING"))
+        self.assertEqual(self.current()[0][:3], ("text", "Wi-Fi 연결 중", "SG-DEMO"))
         self.write("online", ssid="SG-DEMO", ip="10.70.1.5")
         self.clock.advance(1.5)
-        self.display.update()
-        self.assertEqual(self.overlays()[-1][2:5], ("ONLINE", "SG-DEMO", "10.70.1.5"))
+        self.assertEqual(self.current()[0][:4], ("text", "온라인", "SG-DEMO", "10.70.1.5"))
         self.clock.advance(ONLINE_SHOW_S + 1)
-        self.display.update()
-        self.assertEqual(self.bridge.call_history[-1][0], "oled_overlay_clear")
+        self.assertIsNone(self.current())
+
+    def test_priorities_and_force(self):
+        self.write("setup")
+        self.display.show_status()
+        self.display.show_qr("http://10.42.0.1/p/ABCDEFGH", ("관리 화면", "촬영", "카메라로 찍기"), 30)
+        frame, force = self.current()
+        self.assertEqual(frame[:2], ("qr", "http://10.42.0.1/p/ABCDEFGH"))
+        self.assertTrue(force)
+        self.display.set_menu(("menu", "메뉴", "1/6", "관리 화면 QR", "탭 다음 · 1초 선택"))
+        self.assertEqual(self.current()[0][0], "menu")
+        self.display.notify(("코스 설정됨", "정문", "안내를 시작합니다"), 4)
+        self.assertEqual(self.current()[0][1], "코스 설정됨")
+        self.assertFalse(self.display.show_qr("x" * 200, ("가", "나", "다"), 5))
+
+    def test_status_without_wifi(self):
+        self.write("offline")
+        self.display.show_status()
+        frame, force = self.current()
+        self.assertEqual(frame[1], "Wi-Fi 없음")
+        self.assertTrue(force)
 
     def test_stale_or_missing_state_clears_overlay(self):
         self.write("setup")
         self.display.update()
-        self.wall[0] += STALE_S + 1                        # 서비스가 멈춤
+        self.wall[0] += STALE_S + 1                         # Wi-Fi 서비스가 멈춤
         self.display.update()
-        self.assertEqual(self.bridge.call_history[-1][0], "oled_overlay_clear")
+        self.assertEqual(self.mcu.calls[-1][0], "oled_canvas_clear")
         os.remove(self.path)
-        calls = len(self.bridge.call_history)
+        calls = len(self.mcu.calls)
         self.display.update()
-        self.assertEqual(len(self.bridge.call_history), calls)   # 이미 지웠으면 다시 부르지 않음
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(len(self.mcu.calls), calls)        # 이미 지웠으면 다시 부르지 않음
 
 
 class TestTouchInputCpp(unittest.TestCase):

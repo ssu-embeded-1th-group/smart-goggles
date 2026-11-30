@@ -65,12 +65,13 @@
  *                                    자이로 적분 + 나침반(보정 시) + GPS 진행 방향을 합친 값. Linux는 이 값만 씀
  *   set_heading(deg)     → bool   : 지금 바라보는 방향을 직접 지정 (0=북, 90=동, 0 이상 360 미만)
  *   set_gps_mock(on)     → bool   : 가상 GPS 켜기/끄기
- *   oled_overlay(size, b64, l1, l2, l3, ttl_ms, flags) → bool : OLED에 QR(왼쪽)과 안내 3줄을 ttl_ms 동안 표시
- *                                    size = QR 한 변의 칸 수(21/25/29, 0이면 글자만), b64 = 칸을 행 순서·MSB 먼저로 담은 base64
- *                                    (Bridge 요청 한 개가 256바이트를 넘으면 거부되므로 16진수 대신 base64, QR은 29칸까지)
- *                                    flags 1 = 사용자가 직접 연 화면(메뉴·상태)이라 길안내 중에도 표시. 0이면 길안내(GUIDE)·도착(ARRIVED)
- *                                    화면은 가리지 않음. 다시 부르지 않으면 ttl 뒤 사라짐
- *   oled_overlay_clear() → bool   : 표시 중인 QR·안내를 바로 지움
+ *   oled_canvas_write(offset, b64) → bool : Linux가 그린 128×64 화면(1024바이트, SSD1309 페이지 형식)을 조각으로 받음
+ *                                    (Bridge 요청 한 개가 256바이트까지라 한 번에 최대 192바이트)
+ *   oled_canvas_show(ttl_ms, flags, crc16) → bool : 받은 화면을 ttl_ms 동안 표시. CRC가 다르면 false (Linux가 전체를 다시 보냄)
+ *                                    flags 1 = 사용자가 직접 연 화면(메뉴·상태)이라 길안내 중에도 표시. 0이면 길안내(GUIDE)·
+ *                                    도착(ARRIVED) 화면은 가리지 않음. 다시 부르지 않으면 ttl 뒤 사라짐
+ *   oled_canvas_clear()  → bool   : 표시 중인 화면을 바로 지움
+ *   ※ 한글·QR·메뉴는 모두 Linux(oled_canvas.py, 갈무리 글꼴)가 그림. MCU는 받은 화면을 그대로 복사해 보여 줌
  *   read_touch()         → String : "pressed,held_ms,taps,doubles,longs,holds" (횟수는 부팅 후 누적 → 차이로 새 입력을 앎)
  *   vibrate(mode, on_ms, period_ms, repeat) → bool : 진동 시험·알림 (mode 1 왼쪽, 2 오른쪽, 3 번갈아, 4 양쪽)
  *
@@ -97,6 +98,7 @@
 #include "compass_math.h"
 #include "gps_nmea.h"
 #include "touch_input.h"
+#include "oled_font_ko.h"                // 한글 글꼴 (자동 생성: python3 tools/build_mcu_font.py)
 #if __has_include("imu_calibration.h")
 #include "imu_calibration.h"
 #else
@@ -278,16 +280,9 @@ struct bridge_request {
   bool mock_on;
 };
 
-// OLED 덧씌움 화면 (Wi-Fi 설정 QR 등). Bridge가 pending에 적고 loop가 active로 옮김
-const uint8_t OVERLAY_QR_MAX     = 29;                 // QR 버전 3까지 (칸당 2px로 64px 안에 들어가는 최대 크기)
-const uint8_t OVERLAY_QR_BYTES   = (OVERLAY_QR_MAX * OVERLAY_QR_MAX + 7) / 8;
-const uint8_t OVERLAY_LINE_CHARS = 21;                 // 글자만일 때 한 줄 21자 (6px × 21). QR 옆에는 11자까지 보임
-struct overlay_data {
-  uint8_t size;                                        // 0이면 글자만
-  bool force;                                          // 사용자가 직접 연 화면: 길안내 중에도 표시
-  uint8_t bits[OVERLAY_QR_BYTES];
-  char lines[3][OVERLAY_LINE_CHARS + 1];
-};
+// OLED 덧씌움 화면 (Linux가 그린 메뉴·QR·한글 안내). Bridge가 받는 버퍼에 조각으로 적고, show 때 표시 버퍼로 복사
+const uint16_t CANVAS_BYTES     = 1024;                // 128×64 / 8 (SSD1309 페이지 형식, oled_buf와 같음)
+const uint8_t CANVAS_CHUNK_MAX  = 192;                 // 조각 하나의 최대 바이트 (base64 256자)
 
 // 길안내 상태
 const uint8_t NAV_IMU_ERROR   = 0;       // IMU를 읽지 못함
@@ -518,17 +513,17 @@ unsigned long oled_refresh_ms = 0;
 // Bridge 연결 (이 변수들만 Bridge 함수와 loop가 함께 씀 → 복사할 때 noInterrupts로 보호)
 nav_snapshot published;                  // loop → Bridge 함수: 0.1초마다 갱신되는 값 묶음
 bridge_request pending;                  // Bridge 함수 → loop: 설정 요청
-overlay_data overlay_pending;            // Bridge 함수 → loop: 덧씌움 화면 요청
-bool overlay_pending_set = false;
-bool overlay_pending_clear = false;
-unsigned long overlay_pending_ttl = 0;
-overlay_data overlay_active;             // 지금 표시하는 덧씌움 화면
+uint8_t canvas_pending[CANVAS_BYTES];    // Bridge 함수가 조각을 받아 쌓는 버퍼
+uint8_t canvas_active[CANVAS_BYTES];     // 지금 표시하는 화면 (show 때 pending에서 복사)
+bool canvas_on = false;
+bool canvas_force = false;               // 사용자가 직접 연 화면: 길안내 중에도 표시
+unsigned long canvas_until_ms = 0;
+volatile bool canvas_changed = false;    // 새 화면을 받음 → loop가 바로 한 주기 실행
 bool vibrate_pending = false;            // Bridge vibrate 요청
 uint8_t vibrate_mode = 0;
 unsigned long vibrate_on_ms = 0, vibrate_period_ms = 0;
 uint8_t vibrate_repeat = 0;
-bool overlay_on = false;
-unsigned long overlay_until_ms = 0;
+
 imu_sample imu_latch;                    // read_imu가 마지막으로 내보낸 샘플 (read_pitch가 같은 샘플을 쓰도록)
 unsigned long imu_latch_ms = 0;
 bool imu_latch_valid = false;
@@ -1011,10 +1006,10 @@ void gps_autobaud_tick(unsigned long now) {
   uint8_t next = (uint8_t)((gps_baud_index + 1) % GPS_BAUD_COUNT);
   if (GPS_BAUD_LIST[next] == gps_current_baud()) next = (uint8_t)((next + 1) % GPS_BAUD_COUNT);   // 목록 첫 칸 중복 건너뜀
   gps_serial_begin(next, now);
-  char text[64];
-  char *p = put_str(text, "GPS: data garbled -> trying ");
+  char text[96];
+  char *p = put_str(text, "GPS: 문장이 계속 깨짐 → ");
   p = put_uint(p, gps_current_baud());
-  put_str(p, " baud\n");
+  put_str(p, " bps로 바꿔 봄\n");
   Monitor.print(text);
 #else
   (void)now;
@@ -1026,9 +1021,9 @@ void gps_real_update(unsigned long now) {
   uint8_t link = (uint8_t)gps_link_status(gps_nmea, now, GPS_LIMITS);
   if (link != gps_link && !gps_use_mock) {
     char text[48];
-    char *p = put_str(text, "GPS link: ");
+    char *p = put_str(text, "GPS 링크: ");
     p = put_str(p, GPS_LINK_NAME[gps_link]);
-    p = put_str(p, " -> ");
+    p = put_str(p, " → ");
     p = put_str(p, GPS_LINK_NAME[link]);
     put_str(p, "\n");
     Monitor.print(text);
@@ -1247,7 +1242,7 @@ void gps_lost_alert_tick(uint8_t state, unsigned long now) {
     gps_lost_alerted = true;
     alert_until_ms = now + VIB_LOST_PERIOD_MS * VIB_LOST_REPEAT;
     motor_set_pattern(MOTOR_BOTH, VIB_LOST_ON_MS, VIB_LOST_PERIOD_MS, VIB_LOST_REPEAT, now);
-    Monitor.print("GPS: position lost during guidance (alert sent)\n");
+    Monitor.print("GPS: 길안내 중 위치를 잃음 (진동으로 알림)\n");
   }
 }
 
@@ -1633,6 +1628,28 @@ void oled_text_center(int center_x, int y, const char *s, uint8_t scale) {
   oled_text(center_x - oled_text_width(s, scale) / 2, y, s, scale);
 }
 
+// 한글 글꼴(UTF-8)로 그림. top = 줄의 맨 윗 픽셀. 그린 폭을 돌려줌
+//   KO_BOLD·KO_REGULAR: 한 줄 13px (한글 12px 폭), KO_SMALL: 한 줄 10px (한글 10px 폭)
+int ko_text(int x, int top, const char *s, const KoFont &f) {
+  int baseline = top + f.top - 1;
+  int pen = x;
+  while (*s) {
+    const KoGlyph *g = ko_glyph(f, ko_next_char(s));
+    if (!g) continue;
+    for (uint8_t r = 0; r < g->h; r++) {
+      for (uint8_t c = 0; c < g->w; c++) {
+        if (ko_glyph_pixel(f, g, c, r)) oled_pixel(pen + g->xoff + c, baseline - (g->yoff + g->h - 1 - r));
+      }
+    }
+    pen += g->advance;
+  }
+  return pen - x;
+}
+
+void ko_text_center(int top, const char *s, const KoFont &f) {
+  ko_text((128 - ko_text_width(f, s)) / 2, top, s, f);
+}
+
 // 위(정면)를 가리키는 화살표를 시계방향으로 angle_deg만큼 돌려서 그림
 void oled_arrow(int center_x, int center_y, float angle_deg) {
   // 화살표 모양의 꼭짓점 (x: 오른쪽 +, y: 위쪽 +). 0~2 머리, 3~6 몸통 (몸통 위쪽은 머리와 조금 겹침)
@@ -1664,7 +1681,7 @@ void format_distance(char *out, float meters) {    // "242m", "1.2km", "35km"
     p = put_uint(p, (unsigned long)(meters / 1000.0f + 0.5f));
     put_str(p, "km");
   } else {
-    put_str(p, "FAR");
+    put_str(p, ">999km");
   }
 }
 
@@ -1682,185 +1699,170 @@ void touch_tick(unsigned long now) {
     alert_until_ms = now + VIB_TOUCH_ON_MS + 50;
     motor_set_pattern(MOTOR_BOTH, VIB_TOUCH_ON_MS, VIB_TOUCH_ON_MS + 50, 1, now);
   }
-  static const char *const NAME[5] = { "", "tap", "double", "long", "hold" };
-  char text[24];
-  char *p = put_str(text, "touch: ");
+  static const char *const NAME[5] = { "", "탭", "두 번 톡톡", "5초 누르기", "1초 누르기" };
+  char text[48];
+  char *p = put_str(text, "터치: ");
   p = put_str(p, NAME[event]);
   put_str(p, "\n");
   Monitor.print(text);
 }
 
 // 누르는 동안 맨 아랫줄에 진행 막대
-//   메뉴·안내 화면이 떠 있으면 "OK"까지 1초 (실행), 아니면 "WIFI"까지 5초 (Wi-Fi 설정 모드)
+//   메뉴·안내 화면이 떠 있으면 "선택"까지 1초 (실행), 아니면 "Wi-Fi"까지 5초 (Wi-Fi 설정 모드)
 void draw_touch_bar(unsigned long now, bool menu_like) {
   unsigned long held = touch_held_ms(touch, now);
   if (held < (menu_like ? 150UL : TOUCH_BAR_MS)) return;
-  for (int y = 55; y < 64; y++) {
+  for (int y = 54; y < 64; y++) {
     for (int x = 0; x < 128; x++) oled_pixel_off(x, y);
   }
   if (menu_like ? touch.hold_fired : touch.long_fired) {
-    oled_text_center(64, 56, menu_like ? "OK" : "RELEASE", 1);
+    ko_text_center(54, "손을 떼세요", KO_SMALL);
     return;
   }
   unsigned long goal = menu_like ? TOUCH_CONFIG.hold_ms : TOUCH_CONFIG.long_ms;
-  oled_text(0, 56, menu_like ? "OK" : "WIFI", 1);
+  ko_text(0, 54, menu_like ? "선택" : "Wi-Fi", KO_SMALL);
   int width = (int)((held > goal ? goal : held) * 98UL / goal);
   oled_fill_rect(28, 57, width, 5);
   oled_hline(28, 126, 56);
   oled_hline(28, 126, 62);
 }
 
-// 덧씌움 화면을 보여 줄지: 요청이 살아 있고, 길안내·도착 화면이 아닐 때만 (안내를 절대 가리지 않음)
-bool overlay_visible(unsigned long now) {
-  if (!overlay_on || (long)(overlay_until_ms - now) <= 0) return false;
-  return overlay_active.force || (nav_state != NAV_GUIDE && nav_state != NAV_ARRIVED);
-}
-
-// QR은 밝은 바탕에 어두운 칸으로 그림 (휴대폰 카메라가 읽는 일반 QR과 같은 극성, 1칸 여백 포함)
-void draw_overlay() {
-  const overlay_data &o = overlay_active;
-  if (o.size == 0) {                               // 글자만: 첫 줄 크게, 나머지 작게
-    oled_text_center(64, 8, o.lines[0], strlen(o.lines[0]) <= 10 ? 2 : 1);
-    oled_text_center(64, 34, o.lines[1], 1);
-    oled_text_center(64, 46, o.lines[2], 1);
-    return;
-  }
-  uint8_t scale = ((o.size + 2) * 2 <= 64) ? 2 : 1;
-  int total = (o.size + 2) * scale;
-  int x0 = 0, y0 = (64 - total) / 2;
-  oled_fill_rect(x0, y0, total, total);
-  for (uint8_t y = 0; y < o.size; y++) {
-    for (uint8_t x = 0; x < o.size; x++) {
-      uint16_t i = (uint16_t)y * o.size + x;
-      if (!(o.bits[i >> 3] & (0x80 >> (i & 7)))) continue;
-      for (uint8_t dy = 0; dy < scale; dy++) {
-        for (uint8_t dx = 0; dx < scale; dx++) oled_pixel_off(x0 + (x + 1) * scale + dx, y0 + (y + 1) * scale + dy);
-      }
-    }
-  }
-  int text_x = x0 + total + 3;
-  oled_text(text_x, 10, o.lines[0], 1);
-  oled_text(text_x, 28, o.lines[1], 1);
-  oled_text(text_x, 46, o.lines[2], 1);
+// 덧씌움 화면을 보여 줄지: 살아 있고, 사용자가 직접 연 화면이거나 길안내·도착 화면이 아닐 때만
+bool canvas_visible(unsigned long now) {
+  noInterrupts();
+  bool on = canvas_on && (long)(canvas_until_ms - now) > 0;
+  bool force = canvas_force;
+  interrupts();
+  return on && (force || (nav_state != NAV_GUIDE && nav_state != NAV_ARRIVED));
 }
 
 // 위치가 없을 때 화면: 원인을 링크 상태로 나눠서 보여 줌 (현장에서 바로 조치할 수 있게)
 void draw_gps_problem(unsigned long now) {
-  char text[32];
+  char text[48];
   char *p;
   if (gps_link == GPS_LINK_NO_SIGNAL) {            // 바이트가 하나도 안 옴 → 전원·배선
-    oled_text_center(64, 12, "NO GPS", 2);
-    oled_text_center(64, 33, "NO DATA FROM GPS", 1);
-    oled_text_center(64, 43, "GPS TX -> BOARD D0", 1);
+    ko_text_center(4, "GPS 신호 없음", KO_BOLD);
+    ko_text_center(22, "GPS TX → 보드 D0", KO_REGULAR);
+    ko_text_center(38, "배선을 확인하세요", KO_REGULAR);
   } else if (gps_link == GPS_LINK_GARBLED) {       // 바이트는 오는데 문장이 깨짐 → 보드레이트·노이즈
-    oled_text_center(64, 12, "GPS ERROR", 2);
-    oled_text_center(64, 33, "DATA GARBLED", 1);
-    p = put_str(text, GPS_AUTOBAUD ? "TRY BAUD " : "BAUD ");
-    put_uint(p, gps_current_baud());
-    oled_text_center(64, 43, text, 1);
+    ko_text_center(4, "GPS 데이터 오류", KO_BOLD);
+    ko_text_center(22, GPS_AUTOBAUD ? "통신 속도 찾는 중" : "통신 속도 확인", KO_REGULAR);
+    p = put_uint(text, gps_current_baud());
+    put_str(p, " bps");
+    ko_text_center(38, text, KO_REGULAR);
   } else if (gps_link == GPS_LINK_WEAK_FIX) {      // 위치는 있지만 품질 미달
-    oled_text_center(64, 12, "WEAK FIX", 2);
-    p = put_str(text, "SAT ");
+    ko_text_center(4, "위치 약함", KO_BOLD);
+    p = put_str(text, "위성 ");
     p = put_uint(p, gps_nmea.sats_used);
-    p = put_str(p, " NEED ");
-    put_uint(p, GPS_MIN_SATS);
-    oled_text_center(64, 33, text, 1);
+    p = put_str(p, "개 (");
+    p = put_uint(p, GPS_MIN_SATS);
+    put_str(p, "개 필요)");
+    ko_text_center(22, text, KO_REGULAR);
     p = put_str(text, "HDOP ");
     if (gps_nmea.hdop_valid && gps_nmea.hdop < 99.0f) p = put_fixed(p, gps_nmea.hdop, 1);
     else p = put_str(p, "--");
-    p = put_str(p, " MAX ");
-    put_fixed(p, GPS_MAX_HDOP, 1);
-    oled_text_center(64, 43, text, 1);
+    p = put_str(p, " (");
+    p = put_fixed(p, GPS_MAX_HDOP, 1);
+    put_str(p, " 이하)");
+    ko_text_center(38, text, KO_REGULAR);
   } else {                                         // 문장은 정상, 위치 없음 → 위성 대기 (실내에서는 정상)
-    oled_text_center(64, 12, gps_nmea.had_fix ? "GPS LOST" : "SEARCHING", 2);
-    p = put_str(text, "VIEW ");
+    ko_text_center(4, gps_nmea.had_fix ? "GPS 끊김" : "위성 찾는 중", KO_BOLD);
+    p = put_str(text, "위성 ");
     p = put_uint(p, gps_sats_in_view(gps_nmea, now));
-    p = put_str(p, "  CN0 ");
+    p = put_str(p, "개 · 신호 ");
     put_uint(p, gps_best_cn0(gps_nmea, now));
-    oled_text_center(64, 33, text, 1);
+    ko_text_center(22, text, KO_REGULAR);
     if (mag_heading_fresh(now)) {
       bool true_north = mag_true_heading_ready(now);
-      p = put_str(text, true_north ? "TRUE " : "MAG ");
+      p = put_str(text, true_north ? "진북 " : "자북 ");
       float degrees = true_north ? wrap_360(magnetic_heading_deg + mag_declination) : magnetic_heading_deg;
-      p = put_uint_padded(p, (unsigned long)round_to_int(degrees) % 360, 3);
-      if (!mag_calibrated) put_str(p, "?");
-      oled_text_center(64, 43, text, 1);
+      p = put_uint(p, (unsigned long)round_to_int(degrees) % 360);
+      p = put_str(p, "°");
+      if (!mag_calibrated) put_str(p, " (보정 전)");
+      ko_text_center(38, text, KO_REGULAR);
     } else {
-      oled_text_center(64, 43, "NEED OPEN SKY", 1);
+      ko_text_center(38, "하늘이 트인 곳으로", KO_REGULAR);
     }
   }
 }
 
 // 0.1초마다: 상태에 맞는 화면을 oled_buf에 그림
 void draw_frame(unsigned long now) {
-  char text[32];
+  char text[48];
   char *p;
   oled_clear();
-  if (overlay_visible(now)) {                      // Wi-Fi 설정 QR 등 (길안내 중에는 표시 안 함)
-    draw_overlay();
+  if (canvas_visible(now)) {                       // Linux가 그린 메뉴·QR·한글 안내
+    noInterrupts();
+    memcpy(oled_buf, canvas_active, CANVAS_BYTES);
+    interrupts();
     draw_touch_bar(now, true);
     return;
   }
 
   if (nav_state == NAV_IMU_ERROR) {
-    oled_text_center(64, 12, "IMU ERROR", 2);
-    oled_text_center(64, 38, "CHECK IMU WIRING", 1);
+    ko_text_center(6, "IMU 오류", KO_BOLD);
+    ko_text_center(24, "IMU 배선을", KO_REGULAR);
+    ko_text_center(38, "확인하세요", KO_REGULAR);
   } else if (nav_state == NAV_CALIBRATING) {
-    oled_text_center(64, 12, "HOLD STILL", 2);
-    oled_text_center(64, 38, "GYRO CALIBRATION", 1);
+    ko_text_center(6, "가만히 두세요", KO_BOLD);
+    ko_text_center(24, "자이로 영점을", KO_REGULAR);
+    ko_text_center(38, "맞추는 중", KO_REGULAR);
   } else if (nav_state == NAV_NO_FIX) {
     draw_gps_problem(now);                         // 링크 상태별로 원인과 할 일을 표시
   } else if (nav_state == NAV_ARRIVED) {
-    oled_text_center(64, 10, "ARRIVED", 2);
-    p = put_str(text, "DIST ");
+    ko_text_center(8, "도착했습니다", KO_BOLD);
+    p = put_str(text, "남은 거리 ");
     format_distance(p, nav_distance_m);
-    oled_text_center(64, 36, text, 1);
+    ko_text_center(30, text, KO_REGULAR);
   } else {
     // 왼쪽 64x64: 화살표 (방향을 모르면 '?')
     if (nav_state == NAV_GUIDE) oled_arrow(31, 32, 5.0f * (float)round_to_int(nav_error_deg / 5.0f));
     else oled_char(17, 11, '?', 6);
 
-    // 오른쪽: 거리 / 안내 / heading / bearing
+    // 오른쪽 (x 68~127): 남은 거리 / 안내 / 지금 방향 / 목적지 방향
     format_distance(text, nav_distance_m);
-    oled_text(68, 1, text, 2);
+    oled_text(68, 1, text, 2);                     // 숫자는 크게 (5×7 글꼴 2배)
 
-    if (nav_state != NAV_GUIDE) {
-      put_str(text, "WALK");                       // 걸어야 GPS 진행 방향으로 heading을 알 수 있음
-    } else if (turn_level == 0) {
-      put_str(text, "GO");
-    } else if (turn_level == 3) {
-      put_str(text, "BACK");
-    } else {
-      unsigned long abs_error = (unsigned long)round_to_int(nav_error_deg < 0.0f ? -nav_error_deg : nav_error_deg);
-      p = put_str(text, turn_side < 0 ? "L" : "R");
-      if (abs_error < 100) p = put_str(p, " ");
-      put_uint(p, abs_error);
+    const char *action;
+    if (nav_state != NAV_GUIDE) action = "걸으세요"; // 걸어야 GPS 진행 방향으로 heading을 알 수 있음
+    else if (turn_level == 0) action = "직진";
+    else if (turn_level == 3) action = "뒤로";
+    else action = (turn_side < 0) ? "왼쪽" : "오른쪽";
+    int width = ko_text(68, 18, action, KO_BOLD);
+    if (nav_state == NAV_GUIDE && turn_level != 0 && turn_level != 3) {   // 돌아야 할 각도 (들어갈 때만)
+      p = put_uint(text, (unsigned long)round_to_int(nav_error_deg < 0.0f ? -nav_error_deg : nav_error_deg));
+      put_str(p, "°");
+      if (68 + width + 3 + ko_text_width(KO_SMALL, text) <= 128) ko_text(68 + width + 3, 20, text, KO_SMALL);
     }
-    oled_text(68, 19, text, 2);
 
-    p = put_str(text, "HDG ");
-    if (heading_ok) p = put_uint_padded(p, (unsigned long)round_to_int(heading_deg) % 360, 3);
-    else p = put_str(p, "---");
+    p = put_str(text, "방향 ");
+    if (heading_ok) {
+      p = put_uint(p, (unsigned long)round_to_int(heading_deg) % 360);
+      p = put_str(p, "°");
+    } else {
+      p = put_str(p, "--");
+    }
     if (!gyro_bias_ok) put_str(p, "?");            // 자이로 영점을 못 잡은 상태 (방향이 흐를 수 있음)
-    oled_text(68, 38, text, 1);
+    ko_text(68, 32, text, KO_SMALL);
 
-    p = put_str(text, "BRG ");
-    put_uint_padded(p, (unsigned long)round_to_int(nav_bearing_deg) % 360, 3);
-    oled_text(68, 47, text, 1);
+    p = put_str(text, "목표 ");
+    p = put_uint(p, (unsigned long)round_to_int(nav_bearing_deg) % 360);
+    put_str(p, "°");
+    ko_text(68, 43, text, KO_SMALL);
   }
 
   // 맨 아랫줄: GPS 종류
   if (gps_use_mock) {
-    put_str(text, "MOCK GPS");
+    put_str(text, "가상 GPS");
   } else {
-    p = put_str(text, "S");                        // 사용 위성 수 + HDOP (예: "S08 H1.2")
-    p = put_uint_padded(p, gps_nmea.sats_used, 2);
+    p = put_str(text, "위성 ");                    // 사용 위성 수 + HDOP (예: "위성 12 H0.9", 오른쪽 칸 60px에 맞춤)
+    p = put_uint(p, gps_nmea.sats_used);
     p = put_str(p, " H");
     if (gps_nmea.hdop_valid && gps_nmea.hdop < 10.0f) put_fixed(p, gps_nmea.hdop, 1);
     else put_str(p, "--");
   }
-  if (nav_state == NAV_GUIDE || nav_state == NAV_NO_HEADING) oled_text(68, 56, text, 1);
-  else oled_text_center(64, 56, text, 1);
+  if (nav_state == NAV_GUIDE || nav_state == NAV_NO_HEADING) ko_text(68, 54, text, KO_SMALL);
+  else ko_text_center(54, text, KO_SMALL);
   draw_touch_bar(now, false);
 }
 
@@ -1939,7 +1941,7 @@ void gps_auto_select(unsigned long now) {
   gps_auto = false;                                // 한 번 바꾸면 재부팅 전까지 유지 (실측 도중 가상으로 돌아가지 않게)
   if (gps_use_mock) {
     gps_set_mock(false, now);
-    Monitor.print("GPS module detected on D0 -> real GPS mode\n");
+    Monitor.print("GPS: D0에서 GPS 모듈을 찾음 → 실제 GPS 사용\n");
   }
 }
 
@@ -1953,12 +1955,8 @@ bool bridge_apply_requests(unsigned long now) {
   interrupts();
 
   noInterrupts();
-  bool overlay_set = overlay_pending_set;
-  bool overlay_clear = overlay_pending_clear;
-  unsigned long overlay_ttl = overlay_pending_ttl;
-  if (overlay_set) overlay_active = overlay_pending;
-  overlay_pending_set = false;
-  overlay_pending_clear = false;
+  bool canvas_new = canvas_changed;
+  canvas_changed = false;
   bool vib = vibrate_pending;
   uint8_t vib_mode = vibrate_mode, vib_repeat = vibrate_repeat;
   unsigned long vib_on = vibrate_on_ms, vib_period = vibrate_period_ms;
@@ -1970,16 +1968,7 @@ bool bridge_apply_requests(unsigned long now) {
     motor_set_pattern(vib_mode, vib_on, vib_period, vib_repeat, now);
   }
 
-  bool applied = false;
-  if (overlay_clear) {
-    overlay_on = false;
-    applied = true;
-  }
-  if (overlay_set) {
-    overlay_on = true;
-    overlay_until_ms = now + overlay_ttl;
-    applied = true;
-  }
+  bool applied = canvas_new;                       // 새 화면은 다음 주기를 기다리지 않고 바로 그림
   if (request.target_set) {
     target_lat = request.target_lat;
     target_lon = request.target_lon;
@@ -2165,7 +2154,7 @@ String read_gps_status() {
 }
 
 // base64 한 글자 → 0~63, 아니면 -1
-int overlay_b64_digit(char c) {
+int canvas_b64_digit(char c) {
   if (c >= 'A' && c <= 'Z') return c - 'A';
   if (c >= 'a' && c <= 'z') return c - 'a' + 26;
   if (c >= '0' && c <= '9') return c - '0' + 52;
@@ -2174,54 +2163,59 @@ int overlay_b64_digit(char c) {
   return -1;
 }
 
-// 표준 base64(= 패딩 포함)를 정확히 bytes바이트로 풀어 out에 씀. 길이·글자가 맞지 않으면 false
-bool overlay_b64_decode(const String &text, uint8_t *out, unsigned int bytes) {
-  if (text.length() != ((bytes + 2) / 3) * 4) return false;
+// 표준 base64(= 패딩 포함)를 풀어 out에 씀. 푼 바이트 수, 형식이 틀리거나 max_bytes를 넘으면 -1
+int canvas_b64_decode(const String &text, uint8_t *out, unsigned int max_bytes) {
+  unsigned int length = text.length();
+  if (length == 0 || length % 4 != 0) return -1;
+  unsigned int padding = (text[length - 1] == '=') + (text[length - 2] == '=');
+  unsigned int bytes = length / 4 * 3 - padding;
+  if (bytes > max_bytes) return -1;
   unsigned int written = 0;
-  for (unsigned int i = 0; i < text.length(); i += 4) {
+  for (unsigned int i = 0; i < length; i += 4) {
     int v[4];
     for (uint8_t k = 0; k < 4; k++) {
       char c = text[i + k];
-      v[k] = (c == '=') ? 0 : overlay_b64_digit(c);
-      if (v[k] < 0) return false;
+      bool pad_ok = c == '=' && i + 4 == length && k >= 2;
+      v[k] = pad_ok ? 0 : canvas_b64_digit(c);
+      if (v[k] < 0) return -1;
     }
     uint32_t chunk = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) | ((uint32_t)v[2] << 6) | (uint32_t)v[3];
     for (uint8_t k = 0; k < 3 && written < bytes; k++) out[written++] = (uint8_t)(chunk >> (16 - 8 * k));
   }
-  return written == bytes;
+  return (int)written;
 }
 
-void overlay_copy_line(char *out, const String &text) {
-  uint8_t n = 0;
-  for (unsigned int i = 0; i < text.length() && n < OVERLAY_LINE_CHARS; i++) {
-    char c = text[i];
-    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');      // 글꼴은 대문자가 읽기 쉬움
-    out[n++] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+// CRC-16/CCITT-FALSE (Linux oled_canvas.crc16과 같은 계산)
+uint16_t canvas_crc16(const uint8_t *data, unsigned int length) {
+  uint16_t crc = 0xFFFF;
+  for (unsigned int i = 0; i < length; i++) {
+    crc ^= (uint16_t)data[i] << 8;
+    for (uint8_t bit = 0; bit < 8; bit++) crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
   }
-  out[n] = 0;
+  return crc;
 }
 
-bool oled_overlay(int size, String b64, String line1, String line2, String line3, int ttl_ms, int flags) {
-  if (size != 0 && (size < 21 || size > OVERLAY_QR_MAX || (size - 17) % 4 != 0)) return false;
-  if (ttl_ms < 200 || ttl_ms > 60000) return false;
-  overlay_data o;
-  memset(&o, 0, sizeof(o));
-  o.size = (uint8_t)size;
-  o.force = (flags & 1) != 0;
-  unsigned int bytes = (unsigned int)(size * size + 7) / 8;
-  if (size == 0) {
-    if (b64.length() != 0) return false;
-  } else if (!overlay_b64_decode(b64, o.bits, bytes)) {
-    return false;
-  }
-  overlay_copy_line(o.lines[0], line1);
-  overlay_copy_line(o.lines[1], line2);
-  overlay_copy_line(o.lines[2], line3);
+bool oled_canvas_write(int offset, String b64) {
+  uint8_t chunk[CANVAS_CHUNK_MAX];
+  int length = canvas_b64_decode(b64, chunk, CANVAS_CHUNK_MAX);
+  if (length <= 0 || offset < 0 || offset + length > (int)CANVAS_BYTES) return false;
   noInterrupts();
-  overlay_pending = o;
-  overlay_pending_ttl = (unsigned long)ttl_ms;
-  overlay_pending_set = true;
-  overlay_pending_clear = false;
+  memcpy(&canvas_pending[offset], chunk, (size_t)length);
+  interrupts();
+  return true;
+}
+
+bool oled_canvas_show(int ttl_ms, int flags, int crc) {
+  if (ttl_ms < 200 || ttl_ms > 60000) return false;
+  // pending은 Bridge 함수만 쓰므로 여기서 읽어도 안전. 기대한 내용이 아니면(MCU 재시작 등) 거부 → Linux가 전체를 다시 보냄
+  if (canvas_crc16(canvas_pending, CANVAS_BYTES) != (uint16_t)crc) return false;
+  unsigned long now = millis();
+  noInterrupts();
+  memcpy(canvas_active, canvas_pending, CANVAS_BYTES);
+  canvas_force = (flags & 1) != 0;
+  canvas_until_ms = now + (unsigned long)ttl_ms;
+  canvas_on = true;
+  canvas_changed = true;
   interrupts();
   return true;
 }
@@ -2239,10 +2233,10 @@ bool vibrate(int mode, int on_ms, int period_ms, int repeat) {
   return true;
 }
 
-bool oled_overlay_clear() {
+bool oled_canvas_clear() {
   noInterrupts();
-  overlay_pending_set = false;
-  overlay_pending_clear = true;
+  canvas_on = false;
+  canvas_changed = true;
   interrupts();
   return true;
 }
@@ -2457,9 +2451,9 @@ void setup() {
   oled_hw_setup();                                 // SPI: 핀 설정 + 리셋 / I2C: 할 일 없음
   oled_ok = oled_init();
   oled_clear();
-  oled_text_center(64, 6, "SMART", 2);
-  oled_text_center(64, 26, "GOGGLES", 2);
-  oled_text_center(64, 52, "WAITING FOR LINUX", 1);
+  ko_text_center(8, "스마트 고글", KO_BOLD);
+  ko_text_center(28, "시작하는 중", KO_REGULAR);
+  ko_text_center(48, "Linux 준비를 기다림", KO_SMALL);
   oled_flush_all();
 
   // ③ Bridge: 리눅스 쪽 arduino-router가 준비될 때까지 기다림
@@ -2492,8 +2486,9 @@ void setup() {
   Bridge.provide_safe("read_heading", read_heading);
   Bridge.provide_safe("set_heading",  set_heading);
   Bridge.provide_safe("set_gps_mock", set_gps_mock);
-  Bridge.provide_safe("oled_overlay", oled_overlay);
-  Bridge.provide_safe("oled_overlay_clear", oled_overlay_clear);
+  Bridge.provide_safe("oled_canvas_write", oled_canvas_write);
+  Bridge.provide_safe("oled_canvas_show", oled_canvas_show);
+  Bridge.provide_safe("oled_canvas_clear", oled_canvas_clear);
   Bridge.provide_safe("read_touch",   read_touch);
   Bridge.provide_safe("vibrate",      vibrate);
 #if OLED_USE_SPI && OLED_CHIP == 1309
@@ -2505,16 +2500,16 @@ void setup() {
   Monitor.println(read_imu_info());
   char text[160];
 #if OLED_USE_SPI
-  char *p = put_str(text, "OLED: SPI (DC D7, RST D8, CS D10) - no ACK, check the screen");
+  char *p = put_str(text, "OLED: SPI (DC D7, RST D8, CS D10) - 응답 확인 불가, 화면을 직접 보세요");
 #else
-  char *p = put_str(text, oled_ok ? "OLED: I2C OK" : "OLED: I2C NOT FOUND (check address 0x3C/0x3D)");
+  char *p = put_str(text, oled_ok ? "OLED: I2C 정상" : "OLED: I2C 응답 없음 (주소 0x3C/0x3D 확인)");
 #endif
 #if GPS_MODE == 2
-  p = put_str(p, ", GPS: AUTO (mock until NMEA arrives on D0)\n");
+  p = put_str(p, ", GPS: 자동 (D0에 NMEA가 오기 전까지 가상)\n");
 #elif GPS_MODE == 1
-  p = put_str(p, ", GPS: MOCK (virtual position)\n");
+  p = put_str(p, ", GPS: 가상 위치\n");
 #else
-  p = put_str(p, ", GPS: real module on D0\n");
+  p = put_str(p, ", GPS: D0의 실제 모듈\n");
 #endif
   Monitor.print(text);
 
