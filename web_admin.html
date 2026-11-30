@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>스마트 고글 관리</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e8ee; --muted:#9aa3b2;
+          --fix:#22c55e; --weak:#f59e0b; --off:#9ca3af; --bad:#ef4444; --mock:#a855f7; --target:#f43f5e; --accent:#38bdf8; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+    font:15px/1.45 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif; }
+  .app { display:flex; flex-direction:column; height:100%; }
+  header { display:flex; align-items:center; gap:8px; padding:10px 14px; padding-top:max(10px, env(safe-area-inset-top));
+           background:var(--panel); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; flex:1; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .chip { padding:3px 9px; border-radius:999px; font-size:12px; font-weight:700; color:#0b0d10; background:var(--off); white-space:nowrap; }
+  .map-wrap { position:relative; flex:1; min-height:240px; }
+  #map { position:absolute; inset:0; }
+  .banner { position:absolute; left:10px; right:10px; top:10px; z-index:500; padding:10px 12px; border-radius:10px;
+            background:rgba(23,26,33,.94); border:1px solid var(--accent); font-size:14px; display:none; }
+  .banner.show { display:block; }
+  .fab { position:absolute; right:10px; bottom:10px; z-index:500; display:flex; flex-direction:column; gap:8px; }
+  .fab button { width:44px; height:44px; border-radius:12px; border:1px solid var(--line); background:rgba(23,26,33,.94);
+                color:var(--text); font-size:18px; }
+  .sheet { background:var(--panel); border-top:1px solid var(--line); padding:12px 14px; padding-bottom:max(14px, env(safe-area-inset-bottom));
+           max-height:48vh; overflow-y:auto; }
+  .big { display:flex; gap:10px; margin-bottom:10px; }
+  .big div { flex:1; background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:8px 10px; }
+  .big small { display:block; color:var(--muted); font-size:12px; }
+  .big b { font-size:20px; font-variant-numeric:tabular-nums; }
+  .hint { color:var(--muted); font-size:13px; margin:0 0 10px; min-height:1.2em; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:0 0 12px; font-size:13px; }
+  dt { color:var(--muted); white-space:nowrap; } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; min-width:0; overflow-wrap:anywhere; }
+  .actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .actions button, .confirm button { padding:12px; border-radius:10px; border:1px solid var(--line); background:#222734;
+                                     color:var(--text); font-size:15px; font-weight:600; }
+  button.primary { background:var(--fix); color:#06130a; border-color:var(--fix); }
+  button.armed { background:var(--accent); color:#04121a; border-color:var(--accent); }
+  .confirm { display:none; margin-bottom:12px; padding:10px; border-radius:10px; border:1px solid var(--accent); background:var(--bg); }
+  .confirm.show { display:block; } .confirm p { margin:0 0 8px; } .confirm .row { display:flex; gap:8px; } .confirm .row button { flex:1; }
+  .login { display:none; position:fixed; inset:0; z-index:1000; background:var(--bg); padding:40px 24px; text-align:center; }
+  .login.show { display:block; } .login h2 { margin:30px 0 10px; } .login p { color:var(--muted); }
+  .arrow-icon { background:none; border:none; }
+  .toast { position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:1100; background:#222734; border:1px solid var(--line);
+           padding:10px 14px; border-radius:10px; font-size:14px; display:none; max-width:90vw; }
+  .toast.show { display:block; }
+  h2 { font-size:14px; color:var(--muted); margin:16px 0 8px; font-weight:600; }
+  .course { display:flex; align-items:center; gap:8px; padding:8px 10px; margin-bottom:6px; border:1px solid var(--line);
+            border-radius:10px; background:var(--bg); }
+  .course span { flex:1; min-width:0; overflow-wrap:anywhere; } .course small { color:var(--muted); display:block; font-size:12px; }
+  .course button { padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:#222734; color:var(--text); font-size:13px; }
+  .course button.go { background:var(--fix); color:#06130a; border-color:var(--fix); font-weight:700; }
+  .empty { color:var(--muted); font-size:13px; margin:0 0 6px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header><h1>스마트 고글</h1><span class="chip" id="linkChip">연결 중</span><span class="chip" id="wifiChip">Wi-Fi</span></header>
+  <div class="map-wrap">
+    <div id="map"></div>
+    <div class="banner" id="banner">지도를 탭해 목적지를 고르세요.</div>
+    <div class="fab"><button id="follow" title="고글 위치로">◎</button><button id="fit" title="고글과 목적지 모두 보기">⤢</button></div>
+  </div>
+  <div class="sheet">
+    <div class="confirm" id="confirm">
+      <p id="confirmText"></p>
+      <div class="row"><button id="cancelTarget">취소</button><button id="saveCourse">코스로 저장</button><button class="primary" id="okTarget">목적지로 설정</button></div>
+    </div>
+    <div class="big">
+      <div><small>목적지까지</small><b id="dist">—</b></div>
+      <div><small>안내</small><b id="guide">—</b></div>
+    </div>
+    <p class="hint" id="hint"></p>
+    <dl>
+      <dt>GPS</dt><dd id="gps">—</dd>
+      <dt>방향 (heading / 목적지)</dt><dd id="dirs">—</dd>
+      <dt>나침반</dt><dd id="compass">—</dd>
+      <dt>Wi-Fi</dt><dd id="wifi">—</dd>
+      <dt>목적지</dt><dd id="target">—</dd>
+    </dl>
+    <div class="actions">
+      <button class="primary" id="pick">목적지 설정</button>
+      <button id="coord">좌표로 입력</button>
+      <button id="wifiSetup">Wi-Fi 바꾸기</button>
+      <button id="clearTrack">경로 지우기</button>
+    </div>
+    <h2>데모 코스 <small style="font-weight:400">· 고글 메뉴 COURSES에서도 고를 수 있어요</small></h2>
+    <div id="courses"><p class="empty">저장된 코스가 없습니다.</p></div>
+    <div class="actions"><button id="saveCurrent" style="grid-column:1 / -1">지금 목적지를 코스로 저장</button></div>
+  </div>
+</div>
+<div class="login" id="login"><h2>접속이 필요합니다</h2><p>고글의 터치센서를 <b>두 번 톡톡</b> 누르면<br>OLED에 QR이 나타납니다.<br>휴대폰 카메라로 찍어 주세요.</p></div>
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const COLORS = { FIX:"#22c55e", WEAK_FIX:"#f59e0b", NO_FIX:"#9ca3af", GARBLED:"#ef4444", NO_SIGNAL:"#ef4444", MOCK:"#a855f7" };
+  const LINK_KO = { FIX:"위치 확정", WEAK_FIX:"위치 약함", NO_FIX:"위성 찾는 중", GARBLED:"GPS 데이터 오류", NO_SIGNAL:"GPS 신호 없음" };
+  const STATE_KO = { GUIDE:"안내 중", ARRIVED:"도착", NO_HEADING:"방향 확인 필요", NO_FIX:"위치 없음", CAL:"보정 중", IMU_ERR:"IMU 오류" };
+  const TURN_KO = { "-2":"왼쪽 크게", "-1":"왼쪽", "0":"직진", "1":"오른쪽", "2":"오른쪽 크게", "3":"뒤로" };
+  const fmt = (v, d = 0, u = "") => v == null ? "—" : `${Number(v).toFixed(d)}${u}`;
+  const dist = (m) => m == null ? "—" : (m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${m.toFixed(0)} m`);
+  function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 3000); }
+
+  // 지도 (인터넷이 없으면 타일만 안 보이고 나머지는 동작)
+  const map = L.map("map", { zoomControl: false }).setView([37.4963, 126.9572], 17);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 20, maxNativeZoom: 19, attribution: "&copy; OpenStreetMap" }).addTo(map);
+  const arrow = (color, heading, has) => L.divIcon({ className: "arrow-icon", iconSize: [44, 44], iconAnchor: [22, 22],
+    html: `<svg width="44" height="44" viewBox="-22 -22 44 44" style="transform:rotate(${has ? heading : 0}deg)">
+      <circle r="9" fill="${color}" stroke="#fff" stroke-width="2.5"/>${has ? `<path d="M0,-21 L7,-9 L-7,-9 Z" fill="${color}" stroke="#fff" stroke-width="1.5"/>` : ""}</svg>` });
+  const me = L.marker([0, 0], { icon: arrow("#9ca3af", 0, false), zIndexOffset: 1000 });
+  const trail = L.polyline([], { color: "#60a5fa", weight: 3, opacity: .7 }).addTo(map);
+  const targetMarker = L.circleMarker([0, 0], { radius: 9, color: "#fff", weight: 2, fillColor: "#f43f5e", fillOpacity: 1 }).addTo(map);
+  const targetLine = L.polyline([], { color: "#f43f5e", weight: 2, dashArray: "6 6" }).addTo(map);
+  const pickMarker = L.circleMarker([0, 0], { radius: 9, color: "#38bdf8", weight: 3, fill: false });
+
+  let last = null, lastT = 0, follow = true, picking = false, picked = null, centered = false;
+
+  async function api(path, body) {
+    const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : { cache: "no-store" });
+    if (res.status === 401) { $("login").classList.add("show"); throw new Error("login"); }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `오류 ${res.status}`);
+    return data;
+  }
+
+  function render(s) {
+    last = s;
+    const nav = s.nav || {}, gps = s.gps || {}, comp = s.compass || {}, wifi = s.wifi || {}, tgt = s.target;
+    const mock = nav.mock || gps.mode === "MOCK" || gps.mode === "AUTO";
+    const link = gps.link || "NO_FIX";
+    const color = mock ? COLORS.MOCK : (COLORS[link] || COLORS.NO_FIX);
+    $("linkChip").textContent = mock ? "가상 GPS" : (LINK_KO[link] || link);
+    $("linkChip").style.background = color;
+    $("wifiChip").textContent = wifi.mode === "online" ? "Wi-Fi 연결" : wifi.mode === "setup" ? "Wi-Fi 설정 중" : "Wi-Fi 끊김";
+    $("wifiChip").style.background = wifi.mode === "online" ? COLORS.FIX : COLORS.WEAK_FIX;
+
+    $("dist").textContent = dist(nav.distance);
+    const turn = nav.state === "GUIDE" ? TURN_KO[String(nav.turn)] : (STATE_KO[nav.state] || nav.state || "—");
+    $("guide").textContent = turn || "—";
+    $("hint").textContent = nav.state === "NO_HEADING" ? "방향을 모릅니다. 위치가 잡힌 상태로 몇 걸음 걸어 주세요."
+      : nav.state === "NO_FIX" ? (link === "NO_SIGNAL" ? "GPS 모듈에서 데이터가 오지 않습니다 (배선 확인)." : "하늘이 트인 곳에서 위성을 찾는 중입니다.")
+      : nav.state === "ARRIVED" ? "목적지에 도착했습니다." : "";
+    $("gps").textContent = `${LINK_KO[link] || link} · 위성 ${gps.sats_used ?? "—"}/${gps.sats_view ?? "—"} · HDOP ${gps.hdop != null && gps.hdop < 50 ? gps.hdop.toFixed(1) : "—"}`;
+    $("dirs").textContent = `${fmt(nav.heading, 0, "°")} / ${fmt(nav.bearing, 0, "°")}`;
+    $("compass").textContent = comp.true != null ? `진북 ${fmt(comp.true, 0, "°")}` : comp.magnetic != null ? `자북 ${fmt(comp.magnetic, 0, "°")} (보정 필요)` : "—";
+    $("wifi").textContent = wifi.mode === "online" ? `${wifi.ssid} · ${wifi.ip}`
+      : wifi.mode === "unknown" ? "Wi-Fi 서비스 상태 없음" : (wifi.message || wifi.mode || "—");
+    $("target").textContent = tgt ? `${tgt.lat.toFixed(5)}, ${tgt.lon.toFixed(5)}` : "—";
+
+    if (tgt) targetMarker.setLatLng([tgt.lat, tgt.lon]);
+    if (nav.lat != null) {
+      const pos = [nav.lat, nav.lon];
+      me.setLatLng(pos).setIcon(arrow(color, nav.heading || 0, nav.heading != null)).addTo(map);
+      if (tgt) targetLine.setLatLngs([pos, [tgt.lat, tgt.lon]]);
+      if (s.t > lastT) { trail.addLatLng(pos); lastT = s.t; }
+      if (!centered) { map.setView(pos, 18); centered = true; }
+      else if (follow && !picking) map.panTo(pos, { animate: true, duration: .3 });
+    } else if (!centered && tgt) { map.setView([tgt.lat, tgt.lon], 17); centered = true; }
+  }
+
+  async function poll() {
+    try { render(await api("/api/state")); $("login").classList.remove("show"); }
+    catch (e) { if (e.message !== "login") $("linkChip").textContent = "고글 연결 끊김"; }
+    setTimeout(poll, 1000);
+  }
+
+  // 목적지 설정
+  function showConfirm(lat, lon) {
+    picked = { lat, lon };
+    pickMarker.setLatLng([lat, lon]).addTo(map);
+    const nav = last && last.nav;
+    const d = nav && nav.lat != null ? map.distance([nav.lat, nav.lon], [lat, lon]) : null;
+    $("confirmText").textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}${d != null ? ` (고글에서 ${dist(d)})` : ""}`;
+    $("confirm").classList.add("show");
+  }
+  function endPick() { picking = false; picked = null; $("pick").classList.remove("armed"); $("banner").classList.remove("show"); $("confirm").classList.remove("show"); map.removeLayer(pickMarker); }
+  $("pick").onclick = () => { if (picking) { endPick(); return; } picking = true; follow = false; $("pick").classList.add("armed"); $("banner").classList.add("show"); };
+  map.on("click", (e) => { if (picking) showConfirm(e.latlng.lat, e.latlng.lng); });
+  $("cancelTarget").onclick = endPick;
+  $("okTarget").onclick = async () => {
+    if (!picked) return;
+    $("okTarget").disabled = true;
+    try { await api("/api/target", picked); toast("목적지를 설정했습니다. 고글 안내가 바뀝니다."); endPick(); }
+    catch (e) { if (e.message !== "login") toast(e.message); }
+    finally { $("okTarget").disabled = false; }
+  };
+  $("coord").onclick = () => {
+    const text = prompt("목적지 좌표 (위도, 경도)", last && last.target ? `${last.target.lat.toFixed(6)}, ${last.target.lon.toFixed(6)}` : "");
+    const m = text && text.match(/(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)/);
+    if (m) { picking = true; follow = false; showConfirm(parseFloat(m[1]), parseFloat(m[2])); map.setView([parseFloat(m[1]), parseFloat(m[2])], 17); }
+    else if (text) toast("'위도, 경도' 형식으로 입력하세요");
+  };
+  $("wifiSetup").onclick = async () => {
+    if (!confirm("Wi-Fi 설정 모드로 바꿀까요?\n고글이 지금 Wi-Fi에서 끊기고 설정용 Wi-Fi(SG-SETUP-…)를 엽니다.\n고글 OLED의 QR로 다시 접속하세요.")) return;
+    try { await api("/api/wifi/setup", {}); toast("설정 모드로 바꾸는 중입니다."); } catch (e) { if (e.message !== "login") toast(e.message); }
+  };
+  $("clearTrack").onclick = () => trail.setLatLngs([]);
+
+  // 데모 코스
+  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+  function renderCourses(list) {
+    $("courses").innerHTML = list.length ? list.map((c, i) => `<div class="course"><span>${esc(c.name)}<small>${c.lat.toFixed(5)}, ${c.lon.toFixed(5)}</small></span>
+      <button class="go" data-go="${i}">안내</button><button data-del="${i}">삭제</button></div>`).join("") : '<p class="empty">저장된 코스가 없습니다.</p>';
+  }
+  async function loadCourses() { try { renderCourses(await api("/api/courses")); } catch (e) {} }
+  async function addCourse(lat, lon) {
+    const name = prompt("코스 이름 (고글 화면에는 영문·숫자 이름만 그대로 보입니다)", "");
+    if (!name) return;
+    try { const r = await api("/api/courses", { name, lat, lon }); renderCourses(r.courses); toast("코스를 저장했습니다."); }
+    catch (e) { if (e.message !== "login") toast(e.message); }
+  }
+  $("courses").onclick = async (e) => {
+    const go = e.target.dataset.go, del = e.target.dataset.del;
+    if (go !== undefined) {
+      try { const r = await api("/api/courses/go", { index: +go }); renderCourses(r.courses); toast("이 코스로 안내를 시작합니다."); }
+      catch (err) { if (err.message !== "login") toast(err.message); }
+    } else if (del !== undefined && confirm("이 코스를 삭제할까요?")) {
+      try { const r = await api("/api/courses/delete", { index: +del }); renderCourses(r.courses); }
+      catch (err) { if (err.message !== "login") toast(err.message); }
+    }
+  };
+  $("saveCourse").onclick = async () => { if (picked) { await addCourse(picked.lat, picked.lon); endPick(); } };
+  $("saveCurrent").onclick = () => { if (last && last.target) addCourse(last.target.lat, last.target.lon); };
+  $("follow").onclick = () => { follow = true; if (last && last.nav && last.nav.lat != null) map.setView([last.nav.lat, last.nav.lon], 18); };
+  $("fit").onclick = () => {
+    const pts = []; if (last && last.nav && last.nav.lat != null) pts.push([last.nav.lat, last.nav.lon]);
+    if (last && last.target) pts.push([last.target.lat, last.target.lon]);
+    if (pts.length) { follow = false; map.fitBounds(L.latLngBounds(pts).pad(0.3), { maxZoom: 18 }); }
+  };
+  map.on("dragstart", () => { follow = false; });
+
+  api("/api/track").then((pts) => pts.forEach((p) => trail.addLatLng([p.lat, p.lon]))).catch(() => {});
+  loadCourses();
+  poll();
+})();
+</script>
+</body>
+</html>
