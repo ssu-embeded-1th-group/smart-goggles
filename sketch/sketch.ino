@@ -15,19 +15,28 @@
  *   OLED     : Waveshare 1.51인치 투명 OLED (SSD1309), 4선 SPI (출고 기본값)  VCC→3.3V  GND→GND
  *              DIN→D11  CLK→D13  CS→D10  DC→D7  RES(RST)→D8
  *              ※ 뒷면 0Ω 저항을 옮겨 I2C로 바꾼 모듈이면 OLED_USE_SPI를 0으로 하고 SDA/SCL에 연결
- *   GPS      : GND→GND  GPS의 TX→D0(RX)   VCC는 모듈 규격대로
- *              ※ GPS의 RX→D1은 연결해도, 안 해도 됨 (스케치는 GPS로 아무것도 보내지 않음)
+ *   GPS      : GND→GND  GPS의 TX→D0(RX, 실크 "RX←0")   VCC→5V 또는 3.3V (GY-GPS6MV2 계열은 레귤레이터 내장)
+ *              ※ GPS의 TX를 D1(TX)에 꽂으면 신호가 눌려 아무것도 안 들어옴 (화면: "NO DATA FROM GPS")
+ *              ※ GPS의 RX는 연결하지 않음 (스케치는 GPS로 아무것도 보내지 않고, D1은 부팅 로그가 나가는 핀)
+ *              자세한 결선·점검 절차: docs/hardware/wiring_guide.md
  *   진동모터 : 왼쪽 D5, 오른쪽 D6 → 트랜지스터(모터 드라이버) 모듈의 신호 입력
  *              ※ 모터를 핀에 직접 연결하면 안 됨 (모터가 핀이 낼 수 있는 전류보다 많이 씀)
  *
  * ── GPS 모드 (GPS_MODE) ─────────────────────────────
- *   2 = 자동 (기본값): 부팅 후 가상 GPS로 시작했다가, D0로 GPS 문장(체크섬이 맞는 NMEA)이
- *       한 번이라도 들어오면 그때부터 실제 GPS로 바뀜 (재부팅 전까지 다시 가상으로 돌아가지 않음)
- *       → 책상(GPS 모듈 없음)은 자동으로 가상, 야외 실측(GPS 모듈 연결)은 자동으로 실제
- *   1 = 항상 가상 GPS : GPS 모듈을 꽂은 채로 책상 테스트를 할 때
- *   0 = 항상 실제 GPS : 실측 때 확실하게 고정하고 싶을 때
+ *   0 = 실제 GPS (기본값, 출하용): 위치는 GPS 모듈에서만 받음. 배선이 잘못되면 화면에 원인이 바로 표시됨
+ *   1 = 항상 가상 GPS : GPS 모듈 없이 책상에서 테스트할 때
+ *   2 = 자동 (개발용): 가상 GPS로 시작했다가 D0로 체크섬이 맞는 NMEA가 들어오면 실제 GPS로 바뀜
+ *       ※ 배선이 끊겨 있으면 가상 좌표로 계속 안내하므로 실사용 펌웨어에는 쓰지 말 것
  *   리눅스에서 set_gps_mock(True/False)를 호출하면 그 값으로 고정됨 (자동 전환 끝)
- *   지금 모드는 화면 맨 아래("MOCK GPS" / "GPS S08")와 read_nav의 mock 칸에서 확인
+ *   지금 모드는 화면 맨 아래("MOCK GPS" / "S08 H1.2")와 read_nav의 mock 칸에서 확인
+ *
+ * ── GPS 수신 처리 (gps_nmea.h, PC 단위 테스트: tests/gps_nmea_test.cpp) ──
+ *   · 체크섬이 맞는 RMC·GGA·GSV만 씀. 깨진 문장·너무 긴 줄·이상한 글자는 버리고 개수를 셈
+ *   · 길안내에 쓰는 위치의 조건: fix 품질 1/2/4/5, 사용 위성 GPS_MIN_SATS개 이상, HDOP GPS_MAX_HDOP 이하,
+ *     마지막 위치가 GPS_TIMEOUT_MS 안에 들어옴. 하나라도 어긋나면 WEAK_FIX로 보고 안내를 멈춤
+ *   · 1초에 GPS_MAX_SPEED_MPS보다 많이 튀는 위치는 버림 (연속 GPS_MAX_JUMP_REJECTS번이면 받아들임)
+ *   · 링크 상태: NO_SIGNAL(바이트 없음) / GARBLED(문장 깨짐) / NO_FIX / WEAK_FIX / FIX → 화면·read_gps_status에 표시
+ *   · GPS_AUTOBAUD = 1이면 GARBLED가 이어질 때 9600 → 38400 → 115200 → 57600 → 4800 순서로 바꿔 봄
  *
  * ── 가상 GPS ─────────────────────────────────────────
  *   GPS 모듈 없이 책상에서 테스트하는 모드
@@ -40,7 +49,12 @@
  *   read_imu_info()      → String : 모델, I2C 주소, WHO_AM_I, 초기화 상태
  *   read_imu()           → String : "ax,ay,az,gx,gy,gz,temp" (g, °/s, °C) / 실패 시 ""
  *   read_pitch()         → float  : 앞뒤 기울기(°). read_imu 직후에 부르면 같은 샘플의 값 / 실패 시 -999
- *   read_gps()           → String : "lat,lon" (소수 6자리, 가상 GPS일 때는 가상 위치) / 위치 없으면 ""
+ *   read_gps()           → String : "lat,lon" (소수 6자리, 가상 GPS일 때는 가상 위치) / 길안내에 쓸 위치가 없으면 ""
+ *   read_gps_status()    → String : "link,mode,baud,rx_bytes,sentences,checksum_err,dropped,quality,sats_used,
+ *                                    sats_view,best_cn0,hdop,fix_age_ms,utc,jump_rejects"
+ *                                    link = NO_SIGNAL | GARBLED | NO_FIX | WEAK_FIX | FIX,  mode = REAL | MOCK | AUTO
+ *                                    모르는 값은 빈칸 (fix_age_ms는 위치를 받은 적이 없으면 빈칸)
+ *   start_gps_rx_probe() / read_gps_rx_probe() → D0 레벨을 5초 동안 직접 샘플링 ("high,low,edges,bytes"), 배선 점검용
  *   read_nav()           → String : "ms,state,turn,error,heading,bearing,dist,lat,lon,sats,mock,cal"
  *                                    state = IMU_ERR | CAL | NO_FIX | NO_HEADING | GUIDE | ARRIVED
  *                                    turn  = 0 직진, ±1 조금, ±2 크게 (−왼쪽 +오른쪽), 3 뒤로 / 모르는 값은 빈칸
@@ -63,6 +77,7 @@
 #include <Wire.h>
 #include <SPI.h>
 #include "compass_math.h"
+#include "gps_nmea.h"
 #if __has_include("imu_calibration.h")
 #include "imu_calibration.h"
 #else
@@ -72,7 +87,7 @@ constexpr float BOARD_ACCEL_OFFSET_G[] = {0.0f, 0.0f, 0.0f};
 // ═════════ 1. 설정: 하드웨어에 맞게 여기만 고치면 됨 ═════════
 
 // 실행 모드
-#define GPS_MODE            2           // 2: 자동 (GPS 데이터가 들어오면 실제, 없으면 가상) / 1: 항상 가상 / 0: 항상 실제
+#define GPS_MODE            0           // 0: 실제 GPS (출하용) / 1: 항상 가상 / 2: 자동 (개발용, 위 설명 참고)
 
 // 목적지 (리눅스 config.py의 TARGET_LATITUDE / TARGET_LONGITUDE 기본값과 같은 값)
 #define TARGET_LAT          37.4963
@@ -117,7 +132,8 @@ bool oled_test_lit = false;
 #endif
 
 // GPS UART (GPS의 TX → D0)
-#define GPS_BAUD            9600
+#define GPS_BAUD            9600        // 첫 보드레이트 (NEO-6M/M8N 공장 기본값)
+#define GPS_AUTOBAUD        1           // 1: 문장이 계속 깨지면 다른 보드레이트를 차례로 시도 / 0: GPS_BAUD 고정
 // D0/D1 UART의 이름은 보드 코어 버전에 따라 다름 → 자동 선택
 //   코어 0.55 이상: Serial = Monitor(리눅스 콘솔), D0/D1 = Serial1
 //   그 이전 코어  : D0/D1 = Serial, Serial1은 Bridge 전용 (GPS에 쓰면 Bridge가 끊김)
@@ -147,6 +163,14 @@ const unsigned long TURN_RELEASE_MS     = 100;      // 방향을 바로잡았을
 const float ARRIVE_RADIUS_M             = 10.0f;    // 목적지에서 이 거리 안이면 도착
 const float ARRIVE_EXIT_M               = 15.0f;    // 도착한 뒤 이 거리보다 멀어지면 다시 안내
 const unsigned long GPS_TIMEOUT_MS      = 3000;     // 이 시간 동안 새 위치가 없으면 "GPS 없음"
+const unsigned long GPS_LINK_TIMEOUT_MS = 3000;     // 이 시간 동안 바이트/문장이 없으면 링크 끊김 (모듈은 1초마다 출력)
+const uint8_t GPS_MIN_SATS              = 4;        // 길안내에 쓸 최소 사용 위성 수 (3D fix 최소 조건)
+const float GPS_MAX_HDOP                = 5.0f;     // 이보다 HDOP가 크면 위치가 부정확하다고 보고 안내를 멈춤
+const float GPS_MAX_SPEED_MPS           = 30.0f;    // 1초에 이보다 많이 튄 위치는 버림 (사람 이동 속도 기준 넉넉하게)
+const float GPS_JUMP_SLACK_M            = 50.0f;    // 튐 판정 여유 (첫 fix 직후 수십 m 흔들림 허용)
+const uint8_t GPS_MAX_JUMP_REJECTS      = 5;        // 연속으로 이만큼 버리면 새 위치를 받아들임 (실제로 옮겨진 경우)
+const unsigned long GPS_BAUD_HUNT_MS    = 4000;     // GARBLED가 이만큼 이어지면 다음 보드레이트로
+const unsigned long GPS_LOST_ALERT_MS   = 10000;    // 안내 중 위치를 이만큼 잃으면 진동으로 한 번 알림
 const float COURSE_MIN_SPEED_MPS        = 0.8f;     // 이 속도 이상으로 움직일 때만 GPS 진행 방향을 믿음
 const uint8_t COURSE_INIT_COUNT         = 3;        // 진행 방향이 연속으로 이만큼 들어오면 heading을 그 값으로 시작
 const float COURSE_GAIN                 = 0.1f;     // GPS 진행 방향 쪽으로 heading을 조금씩 당기는 비율 (자이로 드리프트 보정)
@@ -162,6 +186,9 @@ const unsigned long VIB_BACK_PERIOD_MS  = 600;
 const unsigned long VIB_ARRIVE_ON_MS    = 300;      // 도착: 양쪽 동시에 3번
 const unsigned long VIB_ARRIVE_PERIOD_MS = 500;
 const uint8_t VIB_ARRIVE_REPEAT         = 3;
+const unsigned long VIB_LOST_ON_MS      = 60;       // 안내 중 GPS를 오래 잃음: 양쪽 짧게 2번 (도착 진동과 구분)
+const unsigned long VIB_LOST_PERIOD_MS  = 250;
+const uint8_t VIB_LOST_REPEAT           = 2;
 
 // ═════════ 3. 자료형 (구조체는 첫 함수보다 위에 둠) ═════════
 struct imu_sample {
@@ -183,8 +210,24 @@ struct gps_fix {
   bool valid;                            // 지금 위치를 믿을 수 있으면 true (fix)
 };
 
+// read_gps_status용 GPS 수신 상태 (nav_snapshot 안에 함께 게시)
+struct gps_status_snapshot {
+  uint8_t link;                          // GpsLink
+  uint8_t mode;                          // 0 REAL, 1 MOCK, 2 AUTO(아직 가상)
+  unsigned long baud;
+  unsigned long rx_bytes, sentences, checksum_errors, dropped_lines, jump_rejects;
+  uint8_t quality, sats_used, sats_view, best_cn0;
+  bool hdop_valid;
+  float hdop;
+  bool fix_age_valid;
+  unsigned long fix_age_ms;
+  bool utc_valid;
+  unsigned long utc_hhmmss;
+};
+
 // loop()가 0.1초마다 Bridge 함수용으로 통째로 복사해 두는 값 묶음 ("게시판")
 struct nav_snapshot {
+  gps_status_snapshot gps;               // GPS 수신 상태
   imu_sample imu;                        // 최신 IMU 샘플
   bool fix_valid;                        // GPS 위치가 있는지
   double lat, lon;
@@ -362,14 +405,24 @@ unsigned long heading_last_us = 0;
 bool heading_have_last = false;
 
 // GPS
-gps_fix gps_real;                        // 실제 GPS 모듈에서 읽은 값
+const GpsLimits GPS_LIMITS = {
+  GPS_MIN_SATS, GPS_MAX_HDOP, GPS_TIMEOUT_MS, GPS_LINK_TIMEOUT_MS,
+  GPS_MAX_SPEED_MPS, GPS_JUMP_SLACK_M, GPS_MAX_JUMP_REJECTS,
+};
+const unsigned long GPS_BAUD_LIST[] = { GPS_BAUD, 9600, 38400, 115200, 57600, 4800 };
+const uint8_t GPS_BAUD_COUNT = sizeof(GPS_BAUD_LIST) / sizeof(GPS_BAUD_LIST[0]);
+GpsState gps_nmea;                       // NMEA 수신기 상태 (gps_nmea.h)
+gps_fix gps_real;                        // 실제 GPS: gps_nmea에서 0.1초마다 옮겨 담은 값 (valid = 길안내에 써도 됨)
 gps_fix gps_mock;                        // 가상 GPS 값
-bool gps_use_mock = (GPS_MODE != 0);       // 지금 가상 GPS를 쓰는지
+bool gps_use_mock = (GPS_MODE == 1 || GPS_MODE == 2);   // 지금 가상 GPS를 쓰는지
 bool gps_auto = (GPS_MODE == 2);          // 자동 모드: GPS 문장이 들어오면 실제 GPS로 바꿈
-char gps_line[100];                      // 받는 중인 NMEA 문장 한 줄
-uint8_t gps_len = 0;
-unsigned long gps_sentence_count = 0;    // 체크섬이 맞은 문장 수 (배선 확인용)
-unsigned long gps_rx_bytes = 0;          // UART 수신 바이트 수 (위치 미확정 상태에서도 증가)
+uint8_t gps_link = GPS_LINK_NO_SIGNAL;   // 0.1초마다 갱신하는 링크 상태 (GpsLink)
+uint8_t gps_baud_index = 0;              // GPS_BAUD_LIST에서 지금 쓰는 보드레이트
+unsigned long gps_baud_since_ms = 0;     // 이 보드레이트로 바꾼 시각
+bool gps_lost = false;                   // 위치를 받은 뒤 잃은 상태인지
+unsigned long gps_lost_since_ms = 0;     // 잃은 시각
+bool gps_lost_alerted = false;           // 이번에 잃은 것에 대해 이미 진동으로 알렸는지
+unsigned long gps_alert_until_ms = 0;    // 이 시각까지는 알림 진동을 끊지 않음
 constexpr uint8_t GPS_RX_PIN = 0;
 constexpr unsigned long GPS_PROBE_MS = 5000;
 bool gps_probe_active = false;
@@ -379,12 +432,6 @@ unsigned long gps_probe_edges = 0;
 unsigned long gps_probe_high = 0;
 unsigned long gps_probe_low = 0;
 int gps_probe_previous = HIGH;
-unsigned long gps_view_window_ms = 0;
-unsigned long gps_gsv_count = 0;
-uint8_t gps_gsv_view = 0;
-uint8_t gps_gsv_cn0 = 0;
-unsigned long gps_last_rx_ms = 0;        // 마지막으로 올바른 문장을 받은 시각
-unsigned long gps_course_seq = 0;        // 진행 방향이 새로 들어올 때마다 +1
 unsigned long course_seq_used = 0;
 uint8_t course_good_count = 0;
 unsigned long mock_last_ms = 0;
@@ -876,158 +923,72 @@ void heading_update(const imu_sample *s) {
 }
 
 // ═════════ 9. GPS ═════════
+// NMEA 해석과 품질 판정은 gps_nmea.h (하드웨어 의존 없음, PC에서 단위 테스트함)
 gps_fix *gps_active() {                            // 지금 길안내에 쓰는 위치 (가상 또는 실제)
   return gps_use_mock ? &gps_mock : &gps_real;
 }
 
-int hex_value(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
+unsigned long gps_current_baud() {
+  return GPS_BAUD_LIST[gps_baud_index];
 }
 
-// "$....*hh" 형식과 체크섬 확인. 맞으면 '*' 자리를 끊어서 본문만 남김
-bool nmea_checksum_ok(char *line) {
-  if (line[0] != '$') return false;
-  uint8_t sum = 0;
-  char *p = line + 1;
-  while (*p && *p != '*') sum ^= (uint8_t)*p++;
-  if (*p != '*') return false;
-  int high = hex_value(p[1]);
-  if (high < 0) return false;
-  int low = hex_value(p[2]);
-  if (low < 0) return false;
-  if (((high << 4) | low) != sum) return false;
-  *p = 0;
-  return true;
-}
-
-// 쉼표로 나눠 각 칸의 시작 위치를 fields에 넣고 칸 수를 돌려줌
-uint8_t nmea_split(char *line, char **fields, uint8_t max_fields) {
-  uint8_t count = 0;
-  fields[count++] = line;
-  while (*line && count < max_fields) {
-    if (*line == ',') {
-      *line = 0;
-      fields[count++] = line + 1;
-    }
-    line++;
-  }
-  return count;
-}
-
-bool nmea_is_type(const char *header, char a, char b, char c) {      // "$GPRMC", "$GNRMC" 등: 뒤 세 글자로 구분
-  return strlen(header) == 6 && header[3] == a && header[4] == b && header[5] == c;
-}
-
-// NMEA의 "ddmm.mmmm"(도+분) 형식을 도 단위로
-bool nmea_to_degrees(const char *value, const char *hemisphere, double *out) {
-  double raw;
-  if (!parse_decimal(value, &raw) || raw < 0.0) return false;
-  long whole_deg = (long)(raw / 100.0);
-  double minutes = raw - (double)whole_deg * 100.0;
-  if (minutes >= 60.0) return false;
-  double result = (double)whole_deg + minutes / 60.0;
-  char h = hemisphere[0];
-  if (h == 'S' || h == 'W') result = -result;
-  else if (h != 'N' && h != 'E') return false;
-  *out = result;
-  return true;
-}
-
-void gps_set_position(double lat, double lon, unsigned long now) {
-  if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return;
-  gps_real.lat = lat;
-  gps_real.lon = lon;
-  gps_real.ms = now;
-  gps_real.valid = true;
-}
-
-// RMC: 0 머리말, 1 시각, 2 상태(A=유효), 3 위도, 4 N/S, 5 경도, 6 E/W, 7 속도(노트), 8 진행 방향
-void gps_handle_rmc(char **f, uint8_t count, unsigned long now) {
-  if (count < 7) return;
-  if (f[2][0] != 'A') {                            // 'V' = 위치를 아직 못 잡음
-    gps_real.valid = false;
-    return;
-  }
-  double lat, lon, number;
-  if (!nmea_to_degrees(f[3], f[4], &lat) || !nmea_to_degrees(f[5], f[6], &lon)) return;
-  gps_set_position(lat, lon, now);
-  if (count > 7 && parse_decimal(f[7], &number)) gps_real.speed_mps = (float)(number * 0.514444);
-  if (count > 8 && parse_decimal(f[8], &number)) {
-    gps_real.course_deg = wrap_360((float)number);
-    gps_real.course_valid = true;
-  } else {
-    gps_real.course_valid = false;                 // 멈춰 있으면 진행 방향 칸이 비어서 옴
-  }
-  gps_course_seq++;
-}
-
-// GGA: 0 머리말, 1 시각, 2 위도, 3 N/S, 4 경도, 5 E/W, 6 품질(0=없음), 7 위성 수
-void gps_handle_gga(char **f, uint8_t count, unsigned long now) {
-  if (count < 8) return;
-  double lat, lon, number;
-  if (parse_decimal(f[7], &number) && number >= 0.0 && number < 100.0) gps_real.sats = (uint8_t)number;
-  if (f[6][0] == 0 || f[6][0] == '0') {
-    gps_real.valid = false;
-    return;
-  }
-  if (!nmea_to_degrees(f[2], f[3], &lat) || !nmea_to_degrees(f[4], f[5], &lon)) return;
-  gps_set_position(lat, lon, now);
-}
-
-// GSV: GPS 위치를 못 잡아도 수신기가 보고하는 위성과 수신 강도는 확인할 수 있다.
-void gps_handle_gsv(char **fields, uint8_t count, unsigned long now) {
-  if (count < 4) return;
-  if (gps_gsv_count == 0 || now - gps_view_window_ms >= 5000) {
-    gps_view_window_ms = now;
-    gps_gsv_view = 0;
-    gps_gsv_cn0 = 0;
-  }
-  gps_gsv_count++;
-  double number;
-  if (parse_decimal(fields[3], &number) && number >= 0 && number <= 99) {
-    gps_gsv_view = max(gps_gsv_view, (uint8_t)number);
-  }
-  for (uint8_t i = 7; i < count; i += 4) {
-    if (parse_decimal(fields[i], &number) && number > 0 && number <= 99) {
-      gps_gsv_cn0 = max(gps_gsv_cn0, (uint8_t)number);
-    }
-  }
-}
-
-void gps_parse_line(char *line, unsigned long now) {
-  if (!nmea_checksum_ok(line)) return;             // 깨진 문장은 버림
-  gps_sentence_count++;
-  gps_last_rx_ms = now;
-  char *fields[21];
-  uint8_t count = nmea_split(line, fields, 21);
-  if (nmea_is_type(fields[0], 'R', 'M', 'C')) gps_handle_rmc(fields, count, now);
-  else if (nmea_is_type(fields[0], 'G', 'G', 'A')) gps_handle_gga(fields, count, now);
-  else if (nmea_is_type(fields[0], 'G', 'S', 'V')) gps_handle_gsv(fields, count, now);
+void gps_serial_begin(uint8_t baud_index, unsigned long now) {
+  gps_baud_index = baud_index;
+  gps_baud_since_ms = now;
+  gps_nmea.len = 0;                                // 이전 보드레이트로 받던 줄은 버림
+  GPS_SERIAL.begin(gps_current_baud());
 }
 
 // loop()가 돌 때마다: 도착해 있는 글자만 처리 (기다리지 않음)
 void gps_poll(unsigned long now) {
-  uint8_t budget = 96;                             // 한 바퀴에 처리할 최대 글자 수
+  uint8_t budget = 96;                             // 한 바퀴에 처리할 최대 글자 수 (Bridge 응답이 늦어지지 않게)
   while (budget-- > 0 && GPS_SERIAL.available() > 0) {
-    char c = (char)GPS_SERIAL.read();
-    gps_rx_bytes++;
-    if (c == '$') {                                // 새 문장 시작
-      gps_len = 0;
-      gps_line[gps_len++] = c;
-    } else if (c == '\r' || c == '\n') {           // 문장 끝
-      if (gps_len > 0) {
-        gps_line[gps_len] = 0;
-        gps_parse_line(gps_line, now);
-      }
-      gps_len = 0;
-    } else if (gps_len > 0) {
-      if (gps_len < sizeof(gps_line) - 1) gps_line[gps_len++] = c;
-      else gps_len = 0;                            // 너무 긴 문장은 버림
-    }
+    gps_feed(gps_nmea, (char)GPS_SERIAL.read(), now, GPS_LIMITS);
   }
+}
+
+// 0.1초마다: 문장이 계속 깨지면(GARBLED) 다음 보드레이트로 바꿔 봄
+void gps_autobaud_tick(unsigned long now) {
+#if GPS_AUTOBAUD
+  if (gps_link != GPS_LINK_GARBLED) {
+    gps_baud_since_ms = now;                       // 정상(또는 신호 없음)이면 지금 보드레이트 유지
+    return;
+  }
+  if (now - gps_baud_since_ms < GPS_BAUD_HUNT_MS) return;
+  uint8_t next = (uint8_t)((gps_baud_index + 1) % GPS_BAUD_COUNT);
+  if (GPS_BAUD_LIST[next] == gps_current_baud()) next = (uint8_t)((next + 1) % GPS_BAUD_COUNT);   // 목록 첫 칸 중복 건너뜀
+  gps_serial_begin(next, now);
+  char text[64];
+  char *p = put_str(text, "GPS: data garbled -> trying ");
+  p = put_uint(p, gps_current_baud());
+  put_str(p, " baud\n");
+  Monitor.print(text);
+#else
+  (void)now;
+#endif
+}
+
+// 0.1초마다: 수신기 상태 → 길안내용 gps_real, 링크 상태
+void gps_real_update(unsigned long now) {
+  uint8_t link = (uint8_t)gps_link_status(gps_nmea, now, GPS_LIMITS);
+  if (link != gps_link && !gps_use_mock) {
+    char text[48];
+    char *p = put_str(text, "GPS link: ");
+    p = put_str(p, GPS_LINK_NAME[gps_link]);
+    p = put_str(p, " -> ");
+    p = put_str(p, GPS_LINK_NAME[link]);
+    put_str(p, "\n");
+    Monitor.print(text);
+  }
+  gps_link = link;
+  gps_real.valid = (link == GPS_LINK_FIX);
+  gps_real.lat = gps_nmea.lat;
+  gps_real.lon = gps_nmea.lon;
+  gps_real.ms = gps_nmea.pos_ms;
+  gps_real.speed_mps = gps_nmea.speed_mps;
+  gps_real.course_deg = gps_nmea.course_deg;
+  gps_real.course_valid = gps_nmea.course_valid;
+  gps_real.sats = gps_nmea.sats_used;
 }
 
 void gps_mock_reset(unsigned long now) {
@@ -1044,9 +1005,10 @@ void gps_mock_reset(unsigned long now) {
   heading_ok = true;
 }
 
-// 0.1초마다: 실제 GPS는 유효시간 검사, 가상 GPS는 "걷기"
+// 0.1초마다: 실제 GPS는 수신기 상태 반영·보드레이트 탐색, 가상 GPS는 "걷기"
 void gps_tick(unsigned long now) {
-  if (gps_real.valid && now - gps_real.ms > GPS_TIMEOUT_MS) gps_real.valid = false;
+  gps_real_update(now);
+  gps_autobaud_tick(now);
   if (!gps_use_mock) return;
 
   float dt = (float)(now - mock_last_ms) * 0.001f;
@@ -1067,8 +1029,8 @@ void gps_tick(unsigned long now) {
 // 걷는 중이면 GPS 진행 방향으로 heading을 시작·보정 (실제 GPS일 때만)
 void heading_fuse_course() {
   if (gps_use_mock || mag_true_heading_ready(millis())) return;
-  if (gps_course_seq == course_seq_used) return;   // 새 진행 방향이 들어왔을 때만
-  course_seq_used = gps_course_seq;
+  if (gps_nmea.course_seq == course_seq_used) return;   // 새 진행 방향이 들어왔을 때만
+  course_seq_used = gps_nmea.course_seq;
   if (!gps_real.valid || !gps_real.course_valid || gps_real.speed_mps < COURSE_MIN_SPEED_MPS) {
     course_good_count = 0;                         // 느리거나 멈춰 있으면 진행 방향을 믿지 않음
     return;
@@ -1137,6 +1099,7 @@ void motor_update(unsigned long now) {
 // 판단 결과 → 진동 패턴
 void motor_select(unsigned long now) {
   if (nav_state == NAV_ARRIVED) return;            // 도착 진동은 도착한 순간 한 번만 시작됨 (nav_tick)
+  if ((long)(gps_alert_until_ms - now) > 0) return;    // GPS 끊김 알림 진동이 끝날 때까지 기다림
   if (nav_state != NAV_GUIDE || turn_level == 0) {
     motor_set_pattern(MOTOR_OFF, 0, 0, 0, now);    // 정면이거나 안내 중이 아니면 끔
     return;
@@ -1216,6 +1179,25 @@ int turn_code() {                                  // read_nav·디버그 출력
   return (int)turn_level * (int)turn_side;
 }
 
+// 안내 중이던 실제 GPS 위치를 GPS_LOST_ALERT_MS 동안 잃으면 진동으로 한 번 알림 (화면을 안 보는 상황 대비)
+void gps_lost_alert_tick(uint8_t state, unsigned long now) {
+  if (state != NAV_NO_FIX || gps_use_mock || !gps_nmea.had_fix) {
+    gps_lost = false;
+    gps_lost_alerted = false;
+    return;
+  }
+  if (!gps_lost) {
+    gps_lost = true;
+    gps_lost_since_ms = now;
+  }
+  if (!gps_lost_alerted && now - gps_lost_since_ms >= GPS_LOST_ALERT_MS) {
+    gps_lost_alerted = true;
+    gps_alert_until_ms = now + VIB_LOST_PERIOD_MS * VIB_LOST_REPEAT;
+    motor_set_pattern(MOTOR_BOTH, VIB_LOST_ON_MS, VIB_LOST_PERIOD_MS, VIB_LOST_REPEAT, now);
+    Monitor.print("GPS: position lost during guidance (alert sent)\n");
+  }
+}
+
 // 0.1초마다: 상태 결정 → 거리·방위각 → 이탈 판단
 void nav_tick(unsigned long now) {
   gps_fix *fix = gps_active();
@@ -1246,6 +1228,7 @@ void nav_tick(unsigned long now) {
   if (state == NAV_ARRIVED && nav_state != NAV_ARRIVED) {        // 도착한 순간: 양쪽 3번
     motor_set_pattern(MOTOR_BOTH, VIB_ARRIVE_ON_MS, VIB_ARRIVE_PERIOD_MS, VIB_ARRIVE_REPEAT, now);
   }
+  gps_lost_alert_tick(state, now);
   nav_state = state;
 }
 
@@ -1632,6 +1615,53 @@ void format_distance(char *out, float meters) {    // "242m", "1.2km", "35km"
   }
 }
 
+// 위치가 없을 때 화면: 원인을 링크 상태로 나눠서 보여 줌 (현장에서 바로 조치할 수 있게)
+void draw_gps_problem(unsigned long now) {
+  char text[32];
+  char *p;
+  if (gps_link == GPS_LINK_NO_SIGNAL) {            // 바이트가 하나도 안 옴 → 전원·배선
+    oled_text_center(64, 12, "NO GPS", 2);
+    oled_text_center(64, 33, "NO DATA FROM GPS", 1);
+    oled_text_center(64, 43, "GPS TX -> BOARD D0", 1);
+  } else if (gps_link == GPS_LINK_GARBLED) {       // 바이트는 오는데 문장이 깨짐 → 보드레이트·노이즈
+    oled_text_center(64, 12, "GPS ERROR", 2);
+    oled_text_center(64, 33, "DATA GARBLED", 1);
+    p = put_str(text, GPS_AUTOBAUD ? "TRY BAUD " : "BAUD ");
+    put_uint(p, gps_current_baud());
+    oled_text_center(64, 43, text, 1);
+  } else if (gps_link == GPS_LINK_WEAK_FIX) {      // 위치는 있지만 품질 미달
+    oled_text_center(64, 12, "WEAK FIX", 2);
+    p = put_str(text, "SAT ");
+    p = put_uint(p, gps_nmea.sats_used);
+    p = put_str(p, " NEED ");
+    put_uint(p, GPS_MIN_SATS);
+    oled_text_center(64, 33, text, 1);
+    p = put_str(text, "HDOP ");
+    if (gps_nmea.hdop_valid && gps_nmea.hdop < 99.0f) p = put_fixed(p, gps_nmea.hdop, 1);
+    else p = put_str(p, "--");
+    p = put_str(p, " MAX ");
+    put_fixed(p, GPS_MAX_HDOP, 1);
+    oled_text_center(64, 43, text, 1);
+  } else {                                         // 문장은 정상, 위치 없음 → 위성 대기 (실내에서는 정상)
+    oled_text_center(64, 12, gps_nmea.had_fix ? "GPS LOST" : "SEARCHING", 2);
+    p = put_str(text, "VIEW ");
+    p = put_uint(p, gps_sats_in_view(gps_nmea, now));
+    p = put_str(p, "  CN0 ");
+    put_uint(p, gps_best_cn0(gps_nmea, now));
+    oled_text_center(64, 33, text, 1);
+    if (mag_heading_fresh(now)) {
+      bool true_north = mag_true_heading_ready(now);
+      p = put_str(text, true_north ? "TRUE " : "MAG ");
+      float degrees = true_north ? wrap_360(magnetic_heading_deg + mag_declination) : magnetic_heading_deg;
+      p = put_uint_padded(p, (unsigned long)round_to_int(degrees) % 360, 3);
+      if (!mag_calibrated) put_str(p, "?");
+      oled_text_center(64, 43, text, 1);
+    } else {
+      oled_text_center(64, 43, "NEED OPEN SKY", 1);
+    }
+  }
+}
+
 // 0.1초마다: 상태에 맞는 화면을 oled_buf에 그림
 void draw_frame(unsigned long now) {
   char text[32];
@@ -1645,23 +1675,7 @@ void draw_frame(unsigned long now) {
     oled_text_center(64, 12, "HOLD STILL", 2);
     oled_text_center(64, 38, "GYRO CALIBRATION", 1);
   } else if (nav_state == NAV_NO_FIX) {
-    oled_text_center(64, 12, "NO GPS FIX", 2);
-    if (gps_sentence_count > 0 && now - gps_last_rx_ms < GPS_TIMEOUT_MS) {
-      p = put_str(text, "NMEA OK  SAT ");          // 문장은 들어오는데 위치를 아직 못 잡음 (실내에서는 정상)
-      put_uint(p, gps_real.sats);
-      oled_text_center(64, 33, text, 1);
-      if (mag_heading_fresh(now)) {
-        bool true_north = mag_true_heading_ready(now);
-        p = put_str(text, true_north ? "TRUE " : "MAG ");
-        float degrees = true_north ? wrap_360(magnetic_heading_deg + mag_declination) : magnetic_heading_deg;
-        p = put_uint_padded(p, (unsigned long)round_to_int(degrees) % 360, 3);
-        if (!mag_calibrated) put_str(p, "?");
-        oled_text_center(64, 43, text, 1);
-      }
-    } else {
-      oled_text_center(64, 34, "NO DATA FROM GPS", 1);   // 문장이 안 들어옴 → 배선·속도 확인
-      oled_text_center(64, 44, "CHECK GPS TX - D0", 1);
-    }
+    draw_gps_problem(now);                         // 링크 상태별로 원인과 할 일을 표시
   } else if (nav_state == NAV_ARRIVED) {
     oled_text_center(64, 10, "ARRIVED", 2);
     p = put_str(text, "DIST ");
@@ -1705,8 +1719,11 @@ void draw_frame(unsigned long now) {
   if (gps_use_mock) {
     put_str(text, "MOCK GPS");
   } else {
-    p = put_str(text, "GPS S");
-    put_uint_padded(p, gps_real.sats, 2);
+    p = put_str(text, "S");                        // 사용 위성 수 + HDOP (예: "S08 H1.2")
+    p = put_uint_padded(p, gps_nmea.sats_used, 2);
+    p = put_str(p, " H");
+    if (gps_nmea.hdop_valid && gps_nmea.hdop < 10.0f) put_fixed(p, gps_nmea.hdop, 1);
+    else put_str(p, "--");
   }
   if (nav_state == NAV_GUIDE || nav_state == NAV_NO_HEADING) oled_text(68, 56, text, 1);
   else oled_text_center(64, 56, text, 1);
@@ -1724,6 +1741,25 @@ void draw_frame(unsigned long now) {
 void snapshot_publish() {
   gps_fix *fix = gps_active();
   nav_snapshot s;
+  unsigned long now = millis();
+  s.gps.link = gps_link;
+  s.gps.mode = gps_auto ? 2 : (gps_use_mock ? 1 : 0);
+  s.gps.baud = gps_current_baud();
+  s.gps.rx_bytes = gps_nmea.rx_bytes;
+  s.gps.sentences = gps_nmea.sentences;
+  s.gps.checksum_errors = gps_nmea.checksum_errors;
+  s.gps.dropped_lines = gps_nmea.dropped_lines;
+  s.gps.jump_rejects = gps_nmea.jump_reject_total;
+  s.gps.quality = gps_nmea.fix_quality;
+  s.gps.sats_used = gps_nmea.sats_used;
+  s.gps.sats_view = gps_sats_in_view(gps_nmea, now);
+  s.gps.best_cn0 = gps_best_cn0(gps_nmea, now);
+  s.gps.hdop_valid = gps_nmea.hdop_valid;
+  s.gps.hdop = gps_nmea.hdop;
+  s.gps.fix_age_valid = gps_nmea.had_fix;
+  s.gps.fix_age_ms = now - gps_nmea.pos_ms;
+  s.gps.utc_valid = gps_nmea.utc_valid;
+  s.gps.utc_hhmmss = gps_nmea.utc_hhmmss;
   s.imu = imu_latest;
   s.fix_valid = fix->valid;
   s.lat = fix->lat;
@@ -1751,14 +1787,14 @@ void gps_set_mock(bool on, unsigned long now) {
   arrived = false;
   turn_reset();
   course_good_count = 0;
-  course_seq_used = gps_course_seq;
+  course_seq_used = gps_nmea.course_seq;
   if (gps_use_mock) gps_mock_reset(now);           // 가상 위치·방향을 처음 값으로
   else heading_ok = false;                         // 실제 GPS: 걷기 시작해야 방향을 알 수 있음 (가상으로 가정한 방향은 버림)
 }
 
 // 0.1초마다: 자동 모드에서 GPS 문장이 들어왔으면 실제 GPS로 바꿈
 void gps_auto_select(unsigned long now) {
-  if (!gps_auto || gps_sentence_count == 0) return;
+  if (!gps_auto || !gps_nmea.any_sentence) return;
   gps_auto = false;                                // 한 번 바꾸면 재부팅 전까지 유지 (실측 도중 가상으로 돌아가지 않게)
   if (gps_use_mock) {
     gps_set_mock(false, now);
@@ -1925,9 +1961,38 @@ String read_gps() {
   return String(text);
 }
 
+// "link,mode,baud,rx_bytes,sentences,checksum_err,dropped,quality,sats_used,sats_view,best_cn0,hdop,fix_age_ms,utc,jump_rejects"
+String read_gps_status() {
+  static const char *const MODE_NAME[3] = { "REAL", "MOCK", "AUTO" };
+  nav_snapshot s;
+  snapshot_read(&s);
+  const gps_status_snapshot &g = s.gps;
+  char text[160];
+  char *p = text;
+  p = put_str(p, GPS_LINK_NAME[g.link]);           *p++ = ',';
+  p = put_str(p, MODE_NAME[g.mode]);               *p++ = ',';
+  p = put_uint(p, g.baud);                         *p++ = ',';
+  p = put_uint(p, g.rx_bytes);                     *p++ = ',';
+  p = put_uint(p, g.sentences);                    *p++ = ',';
+  p = put_uint(p, g.checksum_errors);              *p++ = ',';
+  p = put_uint(p, g.dropped_lines);                *p++ = ',';
+  p = put_uint(p, g.quality);                      *p++ = ',';
+  p = put_uint(p, g.sats_used);                    *p++ = ',';
+  p = put_uint(p, g.sats_view);                    *p++ = ',';
+  p = put_uint(p, g.best_cn0);                     *p++ = ',';
+  if (g.hdop_valid) p = put_fixed(p, g.hdop, 2);
+  *p++ = ',';
+  if (g.fix_age_valid) p = put_uint(p, g.fix_age_ms);
+  *p++ = ',';
+  if (g.utc_valid) p = put_uint_padded(p, g.utc_hhmmss, 6);
+  *p++ = ',';
+  put_uint(p, g.jump_rejects);
+  return String(text);
+}
+
 bool start_gps_rx_probe() {
   gps_probe_start = millis();
-  gps_probe_bytes = gps_rx_bytes;
+  gps_probe_bytes = gps_nmea.rx_bytes;
   gps_probe_edges = 0;
   gps_probe_high = 0;
   gps_probe_low = 0;
@@ -1939,7 +2004,7 @@ bool start_gps_rx_probe() {
 void gps_rx_probe_tick(unsigned long now) {
   if (!gps_probe_active) return;
   if (now - gps_probe_start >= GPS_PROBE_MS) {
-    gps_probe_bytes = gps_rx_bytes - gps_probe_bytes;
+    gps_probe_bytes = gps_nmea.rx_bytes - gps_probe_bytes;
     gps_probe_active = false;
     return;
   }
@@ -2022,8 +2087,7 @@ bool set_gps_mock(bool on) {
 void print_status(unsigned long now) {
   if (DEBUG_PRINT_MS == 0 || now - debug_last_ms < DEBUG_PRINT_MS) return;
   debug_last_ms = now;
-  gps_fix *fix = gps_active();
-  char text[200];
+  char text[256];
   char *p = text;
   p = put_str(p, "[nav] ");
   p = put_str(p, NAV_STATE_NAME[nav_state]);
@@ -2039,19 +2103,22 @@ void print_status(unsigned long now) {
   if (nav_geo_ok) p = put_angle(p, nav_bearing_deg);
   p = put_str(p, " dist=");
   if (nav_geo_ok) p = put_fixed(p, nav_distance_m, 1);
-  p = put_str(p, gps_use_mock ? " gps=MOCK" : (fix->valid ? " gps=FIX" : " gps=NOFIX"));
+  p = put_str(p, " gps=");
+  p = put_str(p, gps_use_mock ? "MOCK" : GPS_LINK_NAME[gps_link]);
   p = put_str(p, " sats=");
-  p = put_uint(p, gps_real.sats);
+  p = put_uint(p, gps_nmea.sats_used);
+  p = put_str(p, " hdop=");
+  if (gps_nmea.hdop_valid) p = put_fixed(p, gps_nmea.hdop, 2);
   p = put_str(p, " nmea=");
-  p = put_uint(p, gps_sentence_count);
+  p = put_uint(p, gps_nmea.sentences);
+  p = put_str(p, " cks=");
+  p = put_uint(p, gps_nmea.checksum_errors);
   p = put_str(p, " rx=");
-  p = put_uint(p, gps_rx_bytes);
-  p = put_str(p, " gsv=");
-  p = put_uint(p, gps_gsv_count);
+  p = put_uint(p, gps_nmea.rx_bytes);
   p = put_str(p, " view=");
-  p = put_uint(p, gps_gsv_view);
+  p = put_uint(p, gps_sats_in_view(gps_nmea, now));
   p = put_str(p, " cn0=");
-  p = put_uint(p, gps_gsv_cn0);
+  p = put_uint(p, gps_best_cn0(gps_nmea, now));
   p = put_str(p, " yaw=");
   p = put_fixed(p, yaw_rate_dps, 1);
   p = put_str(p, " cal=");
@@ -2127,7 +2194,8 @@ void setup() {
   imu_ok = imu_init();
 
   // ⑤ GPS UART 시작, 가상 GPS 준비
-  GPS_SERIAL.begin(GPS_BAUD);
+  gps_reset(gps_nmea);
+  gps_serial_begin(0, millis());
   if (gps_use_mock) gps_mock_reset(millis());
 
   // ⑥ 함수 등록: 리눅스에서 이 이름으로 호출함 (함수들은 published / pending 만 쓰므로 어느 스레드에서 실행돼도 안전)
@@ -2140,6 +2208,7 @@ void setup() {
   Bridge.provide_safe("read_imu",     read_imu);
   Bridge.provide_safe("read_pitch",   read_pitch);
   Bridge.provide_safe("read_gps",     read_gps);
+  Bridge.provide_safe("read_gps_status", read_gps_status);
   Bridge.provide_safe("start_gps_rx_probe", start_gps_rx_probe);
   Bridge.provide_safe("read_gps_rx_probe", read_gps_rx_probe);
   Bridge.provide_safe("read_nav",     read_nav);
