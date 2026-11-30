@@ -104,6 +104,21 @@ CSV의 `status`는 정상 항법 시 `ok`, 방향 기준 대기 시 `waiting_hea
 
 Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](https://docs.arduino.cc/software/app-lab/bridge/bridge-api/)를 기준으로 합니다.
 
+### 3.2 고글 조작 (터치센서 · OLED 메뉴 · 휴대폰 관리 화면)
+
+| 조작 (터치센서 D2) | 메뉴가 닫혀 있을 때 | 메뉴 안에서 |
+|---|---|---|
+| 탭 | 상태 보기 (Wi-Fi·IP) | 다음 항목 |
+| 두 번 톡톡 | 메뉴 열기 | 뒤로 / 닫기 |
+| 1초 누르기 | – | 실행 |
+| 5초 누르기 | Wi-Fi 설정 모드 켜기/끄기 (비상용) | – |
+
+메뉴: `ADMIN QR`(관리 화면 접속) · `COURSES`(데모 코스로 목적지 바꾸기) · `VIBRATION`(진동 시험) · `SYSTEM INFO` · `WIFI SETUP` · `CLOSE`
+
+- **Wi-Fi 자동 연결·설정 모드** (`wifi/goggles_wifi.py`, 보드 호스트의 systemd user 서비스): 저장된 Wi-Fi(시연용 핫스팟 등)에 자동 연결하고, 없으면 설정용 Wi-Fi `SG-SETUP-xxxx`를 열어 OLED에 접속 QR을 띄웁니다. 휴대폰으로 QR을 찍고 설정 페이지에서 핫스팟 이름·비밀번호를 넣으면 고글이 그 Wi-Fi로 옮겨 갑니다.
+- **관리 화면** (`web_admin.py`, `http://<고글 IP>`): 메뉴의 `ADMIN QR`을 휴대폰으로 찍어 접속(일회용 코드 → 12시간 세션). 실시간 지도, GPS·나침반·Wi-Fi 상태, **지도를 탭해 목적지 설정**(재시작 뒤에도 유지), **데모 코스 저장·선택**, Wi-Fi 설정 모드 시작.
+- **보드 배포**: `deploy/deploy.sh` 한 번으로 펌웨어·Python·Wi-Fi 서비스·`app.yaml`(포트 80)을 보냅니다. 보드의 목적지·코스·나침반 보정·CSV·로그는 건드리지 않습니다.
+
 ---
 
 ## 4. 실행 및 테스트 방법

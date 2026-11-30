@@ -1,0 +1,6 @@
+# app.yaml: Arduino App Lab 앱 설정 (보드의 ~/ArduinoApps/smart-goggles/app.yaml로 배포됨)
+name: Smart Goggles
+icon: 
+# 관리 화면(web_admin.py, config.ADMIN_PORT)을 휴대폰에서 열 수 있게 보드 포트로 노출
+ports: [80]
+bricks: []

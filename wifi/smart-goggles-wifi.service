@@ -1,0 +1,13 @@
+[Unit]
+Description=Smart Goggles Wi-Fi auto-connect and setup portal
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/smart-goggles/wifi/goggles_wifi.py run
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

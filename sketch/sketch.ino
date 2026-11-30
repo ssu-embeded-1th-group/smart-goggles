@@ -19,6 +19,8 @@
  *              ※ GPS의 TX를 D1(TX)에 꽂으면 신호가 눌려 아무것도 안 들어옴 (화면: "NO DATA FROM GPS")
  *              ※ GPS의 RX는 연결하지 않음 (스케치는 GPS로 아무것도 보내지 않고, D1은 부팅 로그가 나가는 핀)
  *              자세한 결선·점검 절차: docs/hardware/wiring_guide.md
+ *   터치센서 : TTP223  VCC→3.3V(5V 금지: 출력이 VCC 전압이라 3.3V 핀에 5V가 들어감)  GND→GND  I/O→D2
+ *              기본 설정(점퍼 A·B 열림) = 손이 닿으면 HIGH, 떼면 LOW (TOUCH_ACTIVE_LOW로 반대 극성 지원)
  *   진동모터 : 왼쪽 D5, 오른쪽 D6 → 트랜지스터(모터 드라이버) 모듈의 신호 입력
  *              ※ 모터를 핀에 직접 연결하면 안 됨 (모터가 핀이 낼 수 있는 전류보다 많이 씀)
  *
@@ -63,6 +65,20 @@
  *                                    자이로 적분 + 나침반(보정 시) + GPS 진행 방향을 합친 값. Linux는 이 값만 씀
  *   set_heading(deg)     → bool   : 지금 바라보는 방향을 직접 지정 (0=북, 90=동, 0 이상 360 미만)
  *   set_gps_mock(on)     → bool   : 가상 GPS 켜기/끄기
+ *   oled_overlay(size, b64, l1, l2, l3, ttl_ms, flags) → bool : OLED에 QR(왼쪽)과 안내 3줄을 ttl_ms 동안 표시
+ *                                    size = QR 한 변의 칸 수(21/25/29, 0이면 글자만), b64 = 칸을 행 순서·MSB 먼저로 담은 base64
+ *                                    (Bridge 요청 한 개가 256바이트를 넘으면 거부되므로 16진수 대신 base64, QR은 29칸까지)
+ *                                    flags 1 = 사용자가 직접 연 화면(메뉴·상태)이라 길안내 중에도 표시. 0이면 길안내(GUIDE)·도착(ARRIVED)
+ *                                    화면은 가리지 않음. 다시 부르지 않으면 ttl 뒤 사라짐
+ *   oled_overlay_clear() → bool   : 표시 중인 QR·안내를 바로 지움
+ *   read_touch()         → String : "pressed,held_ms,taps,doubles,longs,holds" (횟수는 부팅 후 누적 → 차이로 새 입력을 앎)
+ *   vibrate(mode, on_ms, period_ms, repeat) → bool : 진동 시험·알림 (mode 1 왼쪽, 2 오른쪽, 3 번갈아, 4 양쪽)
+ *
+ * ── 터치 조작 (touch_input.h, PC 단위 테스트: tests/touch_input_test.cpp) ──
+ *   MCU는 탭·두 번 탭·1초 누르기(HOLD)·5초 누르기(LONG)만 판정하고, 메뉴와 동작은 Linux(touch_menu.py)가 맡음
+ *   · 평소: 탭 = 상태 보기, 두 번 톡톡 = 메뉴, 5초 길게 = Wi-Fi 설정 모드 (비상용)
+ *   · 메뉴: 탭 = 다음 항목, 1초 누르기 = 실행, 두 번 톡톡 = 뒤로/닫기
+ *   · 누르는 동안 맨 아랫줄에 진행 막대 (메뉴에서는 "OK"까지 1초, 평소에는 "WIFI"까지 5초)
  *   ※ 읽는 함수는 0.1초마다 통째로 복사해 둔 값(published)만 돌려줌 → 함수 안에서 I2C 통신·delay 없음
  *   ※ set_ 함수는 요청만 적어 두고(pending) loop()가 다음 바퀴(수 ms 안)에 반영함
  *     (Bridge 함수는 loop()와 다른 스레드에서 loop() 도중에 실행될 수 있어서, 센서·길안내 변수를 직접 건드리지 않게 함)
@@ -80,6 +96,7 @@
 #include <SPI.h>
 #include "compass_math.h"
 #include "gps_nmea.h"
+#include "touch_input.h"
 #if __has_include("imu_calibration.h")
 #include "imu_calibration.h"
 #else
@@ -100,6 +117,10 @@ constexpr float BOARD_ACCEL_OFFSET_G[] = {0.0f, 0.0f, 0.0f};
 #define MOCK_START_LON      126.9550
 #define MOCK_START_HEADING  0.0f        // 부팅 때 바라보는 방향으로 가정할 값 (0 = 북쪽)
 #define MOCK_SPEED_MPS      5.0f        // 가상으로 걸어가는 속도 [m/s] (0이면 제자리, 실제 걸음은 약 1.4)
+
+// 터치센서 (TTP223)
+#define TOUCH_PIN           2
+#define TOUCH_ACTIVE_LOW    0           // 모듈 점퍼 A를 닫아 손이 닿으면 LOW가 되게 했으면 1
 
 // 진동모터 핀
 #define MOTOR_LEFT_PIN      5
@@ -188,9 +209,14 @@ const unsigned long VIB_BACK_PERIOD_MS  = 600;
 const unsigned long VIB_ARRIVE_ON_MS    = 300;      // 도착: 양쪽 동시에 3번
 const unsigned long VIB_ARRIVE_PERIOD_MS = 500;
 const uint8_t VIB_ARRIVE_REPEAT         = 3;
+const unsigned long VIB_TOUCH_ON_MS     = 200;      // 5초 길게 누르기 인식: 양쪽 한 번
 const unsigned long VIB_LOST_ON_MS      = 60;       // 안내 중 GPS를 오래 잃음: 양쪽 짧게 2번 (도착 진동과 구분)
 const unsigned long VIB_LOST_PERIOD_MS  = 250;
 const uint8_t VIB_LOST_REPEAT           = 2;
+
+// 터치 판정 시간 [ms]
+const TouchConfig TOUCH_CONFIG          = { 30, 600, 450, 1000, 5000 };   // 떨림 / 탭 / 두 번 탭 간격 / 누르기(실행) / 길게
+const unsigned long TOUCH_BAR_MS        = 500;      // 이만큼 누르고 있으면 진행 막대를 보여 줌
 
 // ═════════ 3. 자료형 (구조체는 첫 함수보다 위에 둠) ═════════
 struct imu_sample {
@@ -237,6 +263,8 @@ struct nav_snapshot {
   uint8_t state;                         // NAV_...
   int8_t turn;                           // 0 직진, ±1 조금, ±2 크게, 3 뒤로
   bool heading_ok, geo_ok, mock, cal;
+  bool touch_pressed;
+  unsigned long touch_held_ms, touch_taps, touch_doubles, touch_longs, touch_holds;
   float error_deg, heading_deg, bearing_deg, distance_m;
 };
 
@@ -248,6 +276,17 @@ struct bridge_request {
   float heading_deg;
   bool mock_set;
   bool mock_on;
+};
+
+// OLED 덧씌움 화면 (Wi-Fi 설정 QR 등). Bridge가 pending에 적고 loop가 active로 옮김
+const uint8_t OVERLAY_QR_MAX     = 29;                 // QR 버전 3까지 (칸당 2px로 64px 안에 들어가는 최대 크기)
+const uint8_t OVERLAY_QR_BYTES   = (OVERLAY_QR_MAX * OVERLAY_QR_MAX + 7) / 8;
+const uint8_t OVERLAY_LINE_CHARS = 21;                 // 글자만일 때 한 줄 21자 (6px × 21). QR 옆에는 11자까지 보임
+struct overlay_data {
+  uint8_t size;                                        // 0이면 글자만
+  bool force;                                          // 사용자가 직접 연 화면: 길안내 중에도 표시
+  uint8_t bits[OVERLAY_QR_BYTES];
+  char lines[3][OVERLAY_LINE_CHARS + 1];
 };
 
 // 길안내 상태
@@ -424,7 +463,8 @@ unsigned long gps_baud_since_ms = 0;     // 이 보드레이트로 바꾼 시각
 bool gps_lost = false;                   // 위치를 받은 뒤 잃은 상태인지
 unsigned long gps_lost_since_ms = 0;     // 잃은 시각
 bool gps_lost_alerted = false;           // 이번에 잃은 것에 대해 이미 진동으로 알렸는지
-unsigned long gps_alert_until_ms = 0;    // 이 시각까지는 알림 진동을 끊지 않음
+unsigned long alert_until_ms = 0;        // 이 시각까지는 알림 진동(GPS 끊김·터치 확인)을 끊지 않음
+TouchState touch;                        // 터치센서 판정 상태 (touch_input.h)
 constexpr uint8_t GPS_RX_PIN = 0;
 constexpr unsigned long GPS_PROBE_MS = 5000;
 bool gps_probe_active = false;
@@ -478,6 +518,17 @@ unsigned long oled_refresh_ms = 0;
 // Bridge 연결 (이 변수들만 Bridge 함수와 loop가 함께 씀 → 복사할 때 noInterrupts로 보호)
 nav_snapshot published;                  // loop → Bridge 함수: 0.1초마다 갱신되는 값 묶음
 bridge_request pending;                  // Bridge 함수 → loop: 설정 요청
+overlay_data overlay_pending;            // Bridge 함수 → loop: 덧씌움 화면 요청
+bool overlay_pending_set = false;
+bool overlay_pending_clear = false;
+unsigned long overlay_pending_ttl = 0;
+overlay_data overlay_active;             // 지금 표시하는 덧씌움 화면
+bool vibrate_pending = false;            // Bridge vibrate 요청
+uint8_t vibrate_mode = 0;
+unsigned long vibrate_on_ms = 0, vibrate_period_ms = 0;
+uint8_t vibrate_repeat = 0;
+bool overlay_on = false;
+unsigned long overlay_until_ms = 0;
 imu_sample imu_latch;                    // read_imu가 마지막으로 내보낸 샘플 (read_pitch가 같은 샘플을 쓰도록)
 unsigned long imu_latch_ms = 0;
 bool imu_latch_valid = false;
@@ -1101,7 +1152,7 @@ void motor_update(unsigned long now) {
 // 판단 결과 → 진동 패턴
 void motor_select(unsigned long now) {
   if (nav_state == NAV_ARRIVED) return;            // 도착 진동은 도착한 순간 한 번만 시작됨 (nav_tick)
-  if ((long)(gps_alert_until_ms - now) > 0) return;    // GPS 끊김 알림 진동이 끝날 때까지 기다림
+  if ((long)(alert_until_ms - now) > 0) return;    // 알림 진동(GPS 끊김·터치 확인)이 끝날 때까지 기다림
   if (nav_state != NAV_GUIDE || turn_level == 0) {
     motor_set_pattern(MOTOR_OFF, 0, 0, 0, now);    // 정면이거나 안내 중이 아니면 끔
     return;
@@ -1194,7 +1245,7 @@ void gps_lost_alert_tick(uint8_t state, unsigned long now) {
   }
   if (!gps_lost_alerted && now - gps_lost_since_ms >= GPS_LOST_ALERT_MS) {
     gps_lost_alerted = true;
-    gps_alert_until_ms = now + VIB_LOST_PERIOD_MS * VIB_LOST_REPEAT;
+    alert_until_ms = now + VIB_LOST_PERIOD_MS * VIB_LOST_REPEAT;
     motor_set_pattern(MOTOR_BOTH, VIB_LOST_ON_MS, VIB_LOST_PERIOD_MS, VIB_LOST_REPEAT, now);
     Monitor.print("GPS: position lost during guidance (alert sent)\n");
   }
@@ -1617,6 +1668,82 @@ void format_distance(char *out, float meters) {    // "242m", "1.2km", "35km"
   }
 }
 
+void oled_pixel_off(int x, int y) {
+  if (x < 0 || x >= 128 || y < 0 || y >= 64) return;
+  oled_buf[(y >> 3) * 128 + x] &= (uint8_t)~(1 << (y & 7));
+}
+
+// loop()마다: 터치센서를 읽어 탭·두 번 탭·길게 누르기 판정. 실제 동작(Wi-Fi 설정 등)은 Linux가 read_touch로 받아 처리
+void touch_tick(unsigned long now) {
+  bool level = digitalRead(TOUCH_PIN) == HIGH;
+  TouchEvent event = touch_update(touch, TOUCH_ACTIVE_LOW ? !level : level, now, TOUCH_CONFIG);
+  if (event == TOUCH_NONE) return;
+  if (event == TOUCH_LONG) {                       // 손을 떼도 된다는 확인 진동
+    alert_until_ms = now + VIB_TOUCH_ON_MS + 50;
+    motor_set_pattern(MOTOR_BOTH, VIB_TOUCH_ON_MS, VIB_TOUCH_ON_MS + 50, 1, now);
+  }
+  static const char *const NAME[5] = { "", "tap", "double", "long", "hold" };
+  char text[24];
+  char *p = put_str(text, "touch: ");
+  p = put_str(p, NAME[event]);
+  put_str(p, "\n");
+  Monitor.print(text);
+}
+
+// 누르는 동안 맨 아랫줄에 진행 막대
+//   메뉴·안내 화면이 떠 있으면 "OK"까지 1초 (실행), 아니면 "WIFI"까지 5초 (Wi-Fi 설정 모드)
+void draw_touch_bar(unsigned long now, bool menu_like) {
+  unsigned long held = touch_held_ms(touch, now);
+  if (held < (menu_like ? 150UL : TOUCH_BAR_MS)) return;
+  for (int y = 55; y < 64; y++) {
+    for (int x = 0; x < 128; x++) oled_pixel_off(x, y);
+  }
+  if (menu_like ? touch.hold_fired : touch.long_fired) {
+    oled_text_center(64, 56, menu_like ? "OK" : "RELEASE", 1);
+    return;
+  }
+  unsigned long goal = menu_like ? TOUCH_CONFIG.hold_ms : TOUCH_CONFIG.long_ms;
+  oled_text(0, 56, menu_like ? "OK" : "WIFI", 1);
+  int width = (int)((held > goal ? goal : held) * 98UL / goal);
+  oled_fill_rect(28, 57, width, 5);
+  oled_hline(28, 126, 56);
+  oled_hline(28, 126, 62);
+}
+
+// 덧씌움 화면을 보여 줄지: 요청이 살아 있고, 길안내·도착 화면이 아닐 때만 (안내를 절대 가리지 않음)
+bool overlay_visible(unsigned long now) {
+  if (!overlay_on || (long)(overlay_until_ms - now) <= 0) return false;
+  return overlay_active.force || (nav_state != NAV_GUIDE && nav_state != NAV_ARRIVED);
+}
+
+// QR은 밝은 바탕에 어두운 칸으로 그림 (휴대폰 카메라가 읽는 일반 QR과 같은 극성, 1칸 여백 포함)
+void draw_overlay() {
+  const overlay_data &o = overlay_active;
+  if (o.size == 0) {                               // 글자만: 첫 줄 크게, 나머지 작게
+    oled_text_center(64, 8, o.lines[0], strlen(o.lines[0]) <= 10 ? 2 : 1);
+    oled_text_center(64, 34, o.lines[1], 1);
+    oled_text_center(64, 46, o.lines[2], 1);
+    return;
+  }
+  uint8_t scale = ((o.size + 2) * 2 <= 64) ? 2 : 1;
+  int total = (o.size + 2) * scale;
+  int x0 = 0, y0 = (64 - total) / 2;
+  oled_fill_rect(x0, y0, total, total);
+  for (uint8_t y = 0; y < o.size; y++) {
+    for (uint8_t x = 0; x < o.size; x++) {
+      uint16_t i = (uint16_t)y * o.size + x;
+      if (!(o.bits[i >> 3] & (0x80 >> (i & 7)))) continue;
+      for (uint8_t dy = 0; dy < scale; dy++) {
+        for (uint8_t dx = 0; dx < scale; dx++) oled_pixel_off(x0 + (x + 1) * scale + dx, y0 + (y + 1) * scale + dy);
+      }
+    }
+  }
+  int text_x = x0 + total + 3;
+  oled_text(text_x, 10, o.lines[0], 1);
+  oled_text(text_x, 28, o.lines[1], 1);
+  oled_text(text_x, 46, o.lines[2], 1);
+}
+
 // 위치가 없을 때 화면: 원인을 링크 상태로 나눠서 보여 줌 (현장에서 바로 조치할 수 있게)
 void draw_gps_problem(unsigned long now) {
   char text[32];
@@ -1669,6 +1796,11 @@ void draw_frame(unsigned long now) {
   char text[32];
   char *p;
   oled_clear();
+  if (overlay_visible(now)) {                      // Wi-Fi 설정 QR 등 (길안내 중에는 표시 안 함)
+    draw_overlay();
+    draw_touch_bar(now, true);
+    return;
+  }
 
   if (nav_state == NAV_IMU_ERROR) {
     oled_text_center(64, 12, "IMU ERROR", 2);
@@ -1729,6 +1861,7 @@ void draw_frame(unsigned long now) {
   }
   if (nav_state == NAV_GUIDE || nav_state == NAV_NO_HEADING) oled_text(68, 56, text, 1);
   else oled_text_center(64, 56, text, 1);
+  draw_touch_bar(now, false);
 }
 
 // ═════════ 13. Bridge 연결 ═════════
@@ -1777,6 +1910,12 @@ void snapshot_publish() {
   s.heading_deg = heading_deg;
   s.bearing_deg = nav_bearing_deg;
   s.distance_m = nav_distance_m;
+  s.touch_pressed = touch.pressed;
+  s.touch_held_ms = touch_held_ms(touch, now);
+  s.touch_taps = touch.taps;
+  s.touch_doubles = touch.doubles;
+  s.touch_longs = touch.longs;
+  s.touch_holds = touch.holds;
   noInterrupts();
   published = s;
   interrupts();
@@ -1813,7 +1952,34 @@ bool bridge_apply_requests(unsigned long now) {
   pending.mock_set = false;
   interrupts();
 
+  noInterrupts();
+  bool overlay_set = overlay_pending_set;
+  bool overlay_clear = overlay_pending_clear;
+  unsigned long overlay_ttl = overlay_pending_ttl;
+  if (overlay_set) overlay_active = overlay_pending;
+  overlay_pending_set = false;
+  overlay_pending_clear = false;
+  bool vib = vibrate_pending;
+  uint8_t vib_mode = vibrate_mode, vib_repeat = vibrate_repeat;
+  unsigned long vib_on = vibrate_on_ms, vib_period = vibrate_period_ms;
+  vibrate_pending = false;
+  interrupts();
+
+  if (vib) {                                       // 진동 시험·알림: 안내 진동이 끊지 않게 알림 시간을 잡아 둠
+    alert_until_ms = now + vib_period * vib_repeat;
+    motor_set_pattern(vib_mode, vib_on, vib_period, vib_repeat, now);
+  }
+
   bool applied = false;
+  if (overlay_clear) {
+    overlay_on = false;
+    applied = true;
+  }
+  if (overlay_set) {
+    overlay_on = true;
+    overlay_until_ms = now + overlay_ttl;
+    applied = true;
+  }
   if (request.target_set) {
     target_lat = request.target_lat;
     target_lon = request.target_lon;
@@ -1998,6 +2164,104 @@ String read_gps_status() {
   return String(text);
 }
 
+// base64 한 글자 → 0~63, 아니면 -1
+int overlay_b64_digit(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+// 표준 base64(= 패딩 포함)를 정확히 bytes바이트로 풀어 out에 씀. 길이·글자가 맞지 않으면 false
+bool overlay_b64_decode(const String &text, uint8_t *out, unsigned int bytes) {
+  if (text.length() != ((bytes + 2) / 3) * 4) return false;
+  unsigned int written = 0;
+  for (unsigned int i = 0; i < text.length(); i += 4) {
+    int v[4];
+    for (uint8_t k = 0; k < 4; k++) {
+      char c = text[i + k];
+      v[k] = (c == '=') ? 0 : overlay_b64_digit(c);
+      if (v[k] < 0) return false;
+    }
+    uint32_t chunk = ((uint32_t)v[0] << 18) | ((uint32_t)v[1] << 12) | ((uint32_t)v[2] << 6) | (uint32_t)v[3];
+    for (uint8_t k = 0; k < 3 && written < bytes; k++) out[written++] = (uint8_t)(chunk >> (16 - 8 * k));
+  }
+  return written == bytes;
+}
+
+void overlay_copy_line(char *out, const String &text) {
+  uint8_t n = 0;
+  for (unsigned int i = 0; i < text.length() && n < OVERLAY_LINE_CHARS; i++) {
+    char c = text[i];
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');      // 글꼴은 대문자가 읽기 쉬움
+    out[n++] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+  }
+  out[n] = 0;
+}
+
+bool oled_overlay(int size, String b64, String line1, String line2, String line3, int ttl_ms, int flags) {
+  if (size != 0 && (size < 21 || size > OVERLAY_QR_MAX || (size - 17) % 4 != 0)) return false;
+  if (ttl_ms < 200 || ttl_ms > 60000) return false;
+  overlay_data o;
+  memset(&o, 0, sizeof(o));
+  o.size = (uint8_t)size;
+  o.force = (flags & 1) != 0;
+  unsigned int bytes = (unsigned int)(size * size + 7) / 8;
+  if (size == 0) {
+    if (b64.length() != 0) return false;
+  } else if (!overlay_b64_decode(b64, o.bits, bytes)) {
+    return false;
+  }
+  overlay_copy_line(o.lines[0], line1);
+  overlay_copy_line(o.lines[1], line2);
+  overlay_copy_line(o.lines[2], line3);
+  noInterrupts();
+  overlay_pending = o;
+  overlay_pending_ttl = (unsigned long)ttl_ms;
+  overlay_pending_set = true;
+  overlay_pending_clear = false;
+  interrupts();
+  return true;
+}
+
+bool vibrate(int mode, int on_ms, int period_ms, int repeat) {
+  if (mode < MOTOR_LEFT || mode > MOTOR_BOTH || on_ms < 20 || on_ms > 2000 ||
+      period_ms < on_ms || period_ms > 5000 || repeat < 1 || repeat > 10) return false;
+  noInterrupts();
+  vibrate_mode = (uint8_t)mode;
+  vibrate_on_ms = (unsigned long)on_ms;
+  vibrate_period_ms = (unsigned long)period_ms;
+  vibrate_repeat = (uint8_t)repeat;
+  vibrate_pending = true;
+  interrupts();
+  return true;
+}
+
+bool oled_overlay_clear() {
+  noInterrupts();
+  overlay_pending_set = false;
+  overlay_pending_clear = true;
+  interrupts();
+  return true;
+}
+
+// "pressed,held_ms,taps,doubles,longs,holds"
+String read_touch() {
+  nav_snapshot s;
+  snapshot_read(&s);
+  char text[64];
+  char *p = text;
+  *p++ = s.touch_pressed ? '1' : '0';           *p++ = ',';
+  p = put_uint(p, s.touch_held_ms);              *p++ = ',';
+  p = put_uint(p, s.touch_taps);                 *p++ = ',';
+  p = put_uint(p, s.touch_doubles);              *p++ = ',';
+  p = put_uint(p, s.touch_longs);                *p++ = ',';
+  put_uint(p, s.touch_holds);
+  return String(text);
+}
+
 bool start_gps_rx_probe() {
   gps_probe_start = millis();
   gps_probe_bytes = gps_nmea.rx_bytes;
@@ -2169,6 +2433,10 @@ void run_tick(unsigned long now) {
 }
 
 void setup() {
+  // ⓪ 터치센서: 선이 빠져도 "안 눌림"으로 읽히게 반대쪽으로 당겨 둠
+  pinMode(TOUCH_PIN, TOUCH_ACTIVE_LOW ? INPUT_PULLUP : INPUT_PULLDOWN);
+  touch_reset(touch, millis());
+
   // ① 진동모터 핀: 가장 먼저 꺼 둠 (리눅스 부팅을 기다리는 동안 울리지 않게)
   pinMode(MOTOR_LEFT_PIN, OUTPUT);
   pinMode(MOTOR_RIGHT_PIN, OUTPUT);
@@ -2224,6 +2492,10 @@ void setup() {
   Bridge.provide_safe("read_heading", read_heading);
   Bridge.provide_safe("set_heading",  set_heading);
   Bridge.provide_safe("set_gps_mock", set_gps_mock);
+  Bridge.provide_safe("oled_overlay", oled_overlay);
+  Bridge.provide_safe("oled_overlay_clear", oled_overlay_clear);
+  Bridge.provide_safe("read_touch",   read_touch);
+  Bridge.provide_safe("vibrate",      vibrate);
 #if OLED_USE_SPI && OLED_CHIP == 1309
   Bridge.provide_safe("oled_probe_i2c", oled_probe_i2c);
   Bridge.provide_safe("oled_test_start", oled_test_start);
@@ -2252,6 +2524,7 @@ void setup() {
 void loop() {
   unsigned long now = millis();
   gps_rx_probe_tick(now);
+  touch_tick(now);                                 // 터치센서 (떨림 제거·탭·길게 누르기 판정)
   gps_poll(now);                                   // ① GPS 글자 처리 (도착한 것만)
   if (bridge_apply_requests(now)) last_tick_ms = now - TICK_MS;   // ② Bridge 설정 요청 반영 → 바로 한 주기 실행
   if (now - last_tick_ms >= TICK_MS) {             // ③ 0.1초마다: 센서 읽기 → 판단 → 화면 그리기

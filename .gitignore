@@ -5,3 +5,6 @@ logs/
 *.pid
 .venv/
 venv/
+.DS_Store
+run/
+compass_calibration.json

@@ -18,6 +18,18 @@ CSV_FILE = os.environ.get("GOGGLES_CSV_FILE", os.path.join(BASE_DIR, "team.csv")
 # 센서 수집 및 메인 루프 주기 (초)
 LOOP_INTERVAL = float(os.environ.get("GOGGLES_INTERVAL", 0.5))
 
+# Wi-Fi 서비스(wifi/goggles_wifi.py)가 남기는 상태 파일. 보드에서는 앱 폴더의 run/ (컨테이너의 /app/run)
+WIFI_STATE_FILE = os.environ.get(
+    "GOGGLES_WIFI_STATE", os.path.join(os.path.dirname(BASE_DIR), "run", "wifi_state.json"))
+WIFI_REQUEST_FILE = os.path.join(os.path.dirname(WIFI_STATE_FILE), "wifi_request")   # 터치로 설정 모드 요청
+RUN_DIR = os.path.dirname(WIFI_STATE_FILE)            # 실행 중 상태 파일 (목적지 등). 저장소에 올리지 않음
+
+# 관리 화면 (web_admin.py). 보드 app.yaml의 ports에도 같은 번호가 있어야 휴대폰에서 열림
+# 80이면 주소에 포트를 붙이지 않아도 됨 (http://<고글 IP>). 앱 컨테이너는 root가 아니어도 80을 열 수 있음
+ADMIN_PORT = int(os.environ.get("GOGGLES_ADMIN_PORT", 80))
+ADMIN_QR_SHOW_S = 30                                   # 메뉴 ADMIN QR: OLED에 접속 QR을 보여 주는 시간
+UI_INTERVAL = 0.1                                      # 터치·메뉴·OLED 덧씌움 화면 처리 주기 [초]
+
 # 로그 디렉터리 및 파일
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "smart_goggles.log")

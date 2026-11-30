@@ -23,13 +23,17 @@ import csv
 import json
 import logging
 import math
+import threading
 from datetime import datetime
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, List, Tuple
 
 # 프로젝트 모듈 임포트
 import config
 import navigation
 from compass_calibration import CALIBRATION_PATH, apply_calibration
+from wifi_display import WifiDisplay
+from web_admin import WebAdmin, parse_compass, parse_nav
+from touch_menu import MenuActions, TouchMenu, ascii_label, format_info_pages
 
 # Arduino app_utils 및 Bridge 로드 (실제 하드웨어 우선, 미지원 환경에서는 Mock 제공)
 try:
@@ -524,6 +528,57 @@ def save_csv(row_dict: Dict[str, Any]) -> bool:
     return _controller.save_csv(row_dict)
 
 
+class GoggleActions(MenuActions):
+    """고글 메뉴(touch_menu)의 각 항목을 실제 기능에 연결"""
+
+    VIBRATION = {"LEFT": 1, "RIGHT": 2, "BOTH": 4}
+
+    def __init__(self, bridge: Any, display: WifiDisplay, admin: Optional[WebAdmin]):
+        self.bridge = bridge
+        self.display = display
+        self.admin = admin
+
+    def admin_qr(self) -> None:
+        """지금 휴대폰이 닿을 수 있는 주소로 관리 화면 접속 QR을 띄움"""
+        if self.admin is None:
+            self.display.notify(("ADMIN", "NOT AVAILABLE", ""), seconds=4)
+            return
+        wifi = self.display.read_state() or {}
+        if wifi.get("mode") in ("setup", "connecting"):
+            host = "10.42.0.1"                                        # 설정용 Wi-Fi에 붙은 휴대폰
+        else:
+            host = wifi.get("ip") or os.environ.get("HOST_IP", "")
+        if not host:
+            self.display.notify(("ADMIN", "NO WIFI", "MENU > WIFI SETUP"), seconds=5)
+            return
+        self.display.show_qr(self.admin.pairing_url(host), ("ADMIN", "SCAN TO", "OPEN"), config.ADMIN_QR_SHOW_S)
+
+    def courses(self) -> List[str]:
+        if self.admin is None:
+            return []
+        return [ascii_label(c["name"], f"COURSE {i + 1}") for i, c in enumerate(self.admin.courses.load())]
+
+    def set_course(self, index: int) -> bool:
+        return self.admin is not None and self.admin.go_course(index)[0]
+
+    def vibrate(self, side: str) -> bool:
+        return self.bridge.call("vibrate", self.VIBRATION[side], 250, 500, 2) is True
+
+    def info_pages(self) -> List[Tuple[str, str, str]]:
+        wifi = self.display.read_state()
+        return format_info_pages(wifi, navigation.parse_gps_status(self.bridge.call("read_gps_status")),
+                                 parse_nav(self.bridge.call("read_nav")), parse_compass(self.bridge.call("read_compass")))
+
+    def wifi_mode(self) -> Optional[str]:
+        state = self.display.read_state()
+        return state.get("mode") if state else None
+
+    def wifi_request(self, command: str) -> None:
+        os.makedirs(os.path.dirname(config.WIFI_REQUEST_FILE), exist_ok=True)
+        with open(config.WIFI_REQUEST_FILE, "w", encoding="utf-8") as f:
+            f.write(command)
+
+
 def main(max_iterations: Optional[int] = None):
     """
     프로그램 초기화 및 메인 루프 실행
@@ -540,6 +595,40 @@ def main(max_iterations: Optional[int] = None):
     compass_pending = HAS_REAL_ARDUINO_ENV and CALIBRATION_PATH.exists()
     compass_retry_at = 0.0
     last_status: Optional[str] = None
+    wifi_display = WifiDisplay(Bridge, config.WIFI_STATE_FILE) if HAS_REAL_ARDUINO_ENV else None
+    admin: Optional[WebAdmin] = None
+    if HAS_REAL_ARDUINO_ENV:
+        admin = WebAdmin(Bridge, _controller, config.RUN_DIR, config.ADMIN_PORT,
+                         (config.TARGET_LATITUDE, config.TARGET_LONGITUDE),
+                         config.WIFI_STATE_FILE, config.WIFI_REQUEST_FILE)
+        _controller.target_lat, _controller.target_lon = admin.target     # 저장된 목적지로 시작
+        try:
+            admin.start()
+        except OSError as exc:
+            logger.warning("관리 화면을 열지 못함 (포트 %d): %s", config.ADMIN_PORT, exc)
+            admin = None
+
+    ui_failed = False
+
+    def ui_loop() -> None:
+        """터치·메뉴·OLED 덧씌움 화면 (0.1초마다, 센서 기록 루프와 따로)"""
+        nonlocal ui_failed
+        menu = TouchMenu(Bridge, wifi_display, GoggleActions(Bridge, wifi_display, admin))
+        while True:
+            try:
+                if admin is not None:
+                    admin.apply_saved_target()             # 저장된 목적지를 MCU에 (시작 직후 한 번)
+                menu.poll()                                # 탭 = 상태, 두 번 = 메뉴, 5초 = Wi-Fi 설정
+                wifi_display.update()                      # 메뉴·QR·안내를 OLED에 표시
+                ui_failed = False
+            except Exception as exc:
+                if not ui_failed:
+                    logger.warning("터치·화면 처리 실패: %s", exc)
+                ui_failed = True
+            time.sleep(config.UI_INTERVAL)
+
+    if wifi_display is not None:
+        threading.Thread(target=ui_loop, name="touch-ui", daemon=True).start()
 
     def loop():
         nonlocal compass_pending, compass_retry_at, last_status
