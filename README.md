@@ -16,20 +16,19 @@ inu_log.csv 파일과 simulate.py 는 테스트용 파일입니다. 실제로 �
 
 ### 주요 담당 기능:
 1. **Bridge 통신 데이터 수신**:
-   - `Bridge.call("imu_ready")`: MPU-6050 I2C 준비 상태 확인
+   - `Bridge.call("imu_ready")`: IMU(MPU-9250/MPU-6050) I2C 준비 상태 확인
    - `Bridge.call("read_imu")`: 가속도(ax,ay,az), 각속도(gx,gy,gz), 온도(temp) 수신
-   - `Bridge.call("read_pitch")`: 앞뒤 기울기(pitch) 수신
-   - `Bridge.call("read_heading")`: MCU가 계산한 진북 기준 시계방향 방위각 수신 (0 이상 360 미만, 기준 없음은 -999)
-   - `Bridge.call("set_heading", heading, bias_z)`: 현재 자세의 알려진 방위각과 자이로 바이어스를 MCU에 전달 (bool 성공 응답)
-   - `Bridge.call("read_gps")`: GPS 수신 (확장 인터페이스)
+   - `Bridge.call("read_pitch")`: 앞뒤 기울기(pitch) 수신 (실패 시 -999 → 오류로 기록)
+   - `Bridge.call("read_heading")`: MCU가 계산한 진북 기준 시계방향 방위각 (0 이상 360 미만, 기준 없음은 -999)
+   - `Bridge.call("set_heading", heading)`: 현재 바라보는 방위각을 MCU에 기준으로 설정 (bool 성공 응답)
+   - `Bridge.call("read_gps")`: 길안내에 쓸 수 있는 GPS 위치 (`"lat,lon"`, 없으면 `""`)
+   - `Bridge.call("read_gps_status")`: GPS 링크 상태·품질 (`docs/hardware/wiring_guide.md` 참고)
 2. **목표 방위각(Target Bearing) 계산**:
    - 구면 삼각법(Great-Circle Forward Azimuth) 기반으로 현재 GPS 위치에서 목표 위치까지의 방위각(0° ~ 359.9°)을 정밀 계산
 3. **MCU 방향 수신(Heading Update)**:
-   - MCU가 약 100Hz로 MPU-6050 Z축 각속도를 적분하며 Python은 `read_heading`으로 받은 현재 방향을 사용
-   - MCU에 이미 기준이 있으면 Python의 초기 Heading 설정 없이도 즉시 사용
-   - MCU에도 기준이 없으면 `GOGGLES_INITIAL_HEADING`을 `set_heading`으로 한 번 전달한 뒤 MCU의 실제 방위각을 다시 수신
-   - 기준 미설정/소실 시 `waiting_heading` 상태와 설정 방법을 기록하며 IMU/GPS 수집은 계속 수행. Python에서 별도의 자이로 적분이나 임의 방위각 대체는 하지 않음
-   - MCU 재시작/센서 오류 등으로 기준을 잃으면 과거 시작 방향을 자동 재적용하지 않음. 현재 자세를 기준으로 다시 설정해야 함
+   - MCU가 0.1초마다 자이로 적분, 나침반(보정 시), GPS 진행 방향을 합쳐 heading을 계산하고, Python은 `read_heading`으로 받은 값만 사용합니다. Python에서 자이로를 따로 적분하지 않으므로 CSV의 heading이 실제 화살표·진동 안내에 쓰인 값과 같습니다.
+   - MCU에 기준이 없을 때(나침반 미보정이고 아직 걷지 않음)만 `GOGGLES_INITIAL_HEADING`을 `set_heading`으로 한 번 전달합니다.
+   - 기준이 없거나 사라지면 `waiting_heading` 상태와 조치 방법을 기록하며, IMU/GPS 수집은 계속합니다. 과거 시작 방향을 자동으로 다시 적용하거나 임의 방위각으로 대체하지 않습니다.
 4. **목표 방향과 현재 방향의 차이(Angle Error) 계산**:
    - `target_bearing - current_heading`을 계산하고 `-180° ~ +180°` 범위로 정규화 (양수: 우회전 필요, 음수: 좌회전 필요)
 5. **표준 `team.csv` 자동 저장**:
@@ -52,7 +51,12 @@ inu_log.csv 파일과 simulate.py 는 테스트용 파일입니다. 실제로 �
 | `smart-goggles.service` | systemd 등록용 서비스 유닛 파일 |
 | `install_autostart.sh` | 보드에서 원클릭으로 systemd 서비스를 등록 및 활성화하는 스크립트 |
 | `test_smart_goggles.py` | 센서/GPS, MCU 방향 수신, 기준 설정 및 통신 실패에 대한 단위/통합 테스트 |
-| `sketch/sketch.ino` | MCU (STM32U585) 펌웨어: MPU-6050 읽기 및 Bridge RPC 제공 |
+| `sketch/sketch.ino` | MCU (STM32U585) 펌웨어: IMU, GPS, OLED, 진동모터, 길안내, Bridge RPC 제공 |
+| `sketch/gps_nmea.h` | GPS NMEA 해석·품질 판정 (하드웨어 의존 없음, PC에서 단위 테스트) |
+| `tests/gps_nmea_test.cpp` | `gps_nmea.h` C++ 단위 테스트 (실측 NMEA 문장 사용) |
+| `test_gps.py` | GPS 테스트: C++ 파서 빌드·실행, `read_gps_status` 파싱, GPS 링크 감시 로그 |
+| `docs/hardware/wiring_guide.md` | **하드웨어 결선·조립·출하 점검·고장 진단 가이드** |
+| `diagnostics/gps/run_selftest.sh` | PC에서 adb로 실행하는 GPS 자가진단 (출하 점검용) |
 | `analysis/analyze_csv.py` | 팀 표준 CSV 및 imu_log 분석 도구 |
 | `analysis/simulate.py` | 가상 센서 데이터 시뮬레이션 스크립트 |
 
@@ -68,7 +72,7 @@ export GOGGLES_TARGET_LAT=37.4963
 export GOGGLES_TARGET_LON=126.9572
 
 # 실제 현재 바라보는 방위각 (도 단위: 진북 0, 동 90, 남 180, 서 270)
-# 아래 예시는 진북을 향한 상태에서 시작할 때만 사용
+# 나침반을 보정했다면 필요 없음. 아래 예시는 진북을 향한 상태에서 시작할 때만 사용
 export GOGGLES_INITIAL_HEADING=0.0
 
 # GPS 수신 방식: "bridge" | "mock" | "serial" | "none"
@@ -80,35 +84,43 @@ export GOGGLES_GYRO_Z_BIAS=0.0
 
 ---
 
-### 첫 실행 시 기준 방향 설정
+### 3.1 기준 방향(heading) 설정
 
-먼저 변경된 [MCU 스케치](sketch/sketch.ino)를 보드에 업로드해야 합니다. 기존 스케치는 `read_heading`과 `set_heading`을 제공하지 않아 Python이 방향을 수신할 수 없습니다.
+MCU는 아래 중 하나가 있으면 스스로 방향을 잡습니다. 위에서부터 권장 순서입니다.
 
-MPU-6050에는 나침반이 없으므로 기준 없이 현재 동서남북을 알아낼 수 없습니다. 외부 나침반 등으로 착용자가 바라보는 방위각을 확인하고 `GOGGLES_INITIAL_HEADING`에 넣은 뒤, 그 방향을 유지한 상태에서 프로그램을 시작하세요. MCU에 유효한 기준이 이미 있으면 기존 방향을 유지합니다.
+1. **나침반 보정 (MPU-9250)**: 조립한 고글로 한 번만 하면 이후 켜자마자 진북 방향을 압니다.
+   보드의 앱 컨테이너에서 `python compass_calibration.py --declination -9 --forward-axis X`를 실행하고 30초 동안 고글을 세 축으로 돌립니다.
+   자기 편각은 한국 기준 약 -9°(서편)이고, 정면 축은 조립 방향에 따라 다릅니다. 보정값은 `compass_calibration.json`에 저장되고 앱이 시작할 때마다 자동으로 적용됩니다.
+2. **걷기**: GPS 위치가 잡힌(FIX) 상태로 초속 0.8 m 이상 걸으면 GPS 진행 방향으로 heading을 잡습니다.
+3. **직접 지정**: 외부 나침반으로 바라보는 방위각을 확인해 `GOGGLES_INITIAL_HEADING`에 넣고, 그 방향을 유지한 채 프로그램을 시작합니다.
+   ```bash
+   # 예: 고글을 동쪽(90도)으로 향한 상태에서 실행
+   GOGGLES_INITIAL_HEADING=90 python main.py
+   ```
+   초기 기준 설정은 프로세스 시작 후 한 번만 시도합니다. 설정이 적용된 뒤 응답만 유실됐을 수 있으므로, 통신 오류가 나도 같은 시작 방향을 자동으로 다시 보내지 않습니다.
 
-```bash
-# 예: 고글을 동쪽(90도)으로 향한 상태에서 실행
-GOGGLES_INITIAL_HEADING=90 python main.py
-```
+CSV의 `status`는 정상 항법 시 `ok`, 방향 기준 대기 시 `waiting_heading`, GPS 미수신 등으로 목표 방위각을 계산할 수 없을 때 `waiting_gps`, RPC/데이터 오류 시 `error`입니다.
+대기 원인은 기존 `error` 컬럼과 로그에 표시되며 CSV 컬럼 규격은 그대로입니다. IMU의 NaN/무한대, 피치 오류(-999 포함), CSV 저장 실패도 오류로 보고합니다.
 
-`heading`과 목표 방위각은 모두 진북 기준 시계방향 각도입니다. 센서 Z축이 위를 향하는 기본 장착에서는 +gz가 반시계 회전이므로 MCU에서 부호를 반전합니다. 반대로 부착했다면 스케치의 `GYRO_TO_HEADING_SIGN`을 조정하세요. 정지 상태의 gz 평균은 `GOGGLES_GYRO_Z_BIAS`로 전달할 수 있습니다.
-
-초기 기준 설정은 프로세스 시작 후 한 번만 시도합니다. 설정 요청이 MCU에 적용된 뒤 응답만 유실됐을 수 있으므로, 통신 오류가 나도 같은 시작 방향을 자동으로 다시 적용하지 않습니다. 기준이 소실되면 실제 현재 방위각을 확인하고 그 자세에서 다시 시작하거나 `set_heading`으로 재설정하세요. IMU의 NaN/무한대, 피치 오류(-999 포함), CSV 저장 실패도 오류로 보고합니다.
-
-Bridge 호출 및 `provide_safe`의 메인 루프 실행 방식은 [Arduino 공식 Bridge API](https://docs.arduino.cc/software/app-lab/bridge/bridge-api/)를 기준으로 합니다.
-
-CSV의 `status`는 정상 항법 시 `ok`, 방향 기준 대기 시 `waiting_heading`, GPS 미수신/목표 방위각 계산 불가 시 `waiting_gps`, RPC/데이터 오류 시 `error`입니다. 대기 원인은 기존 `error` 컬럼과 로그에 표시되며 CSV 컬럼 규격은 유지됩니다. 방향과 오차를 모두 계산하려면 유효한 MCU 방위각과 GPS가 함께 필요합니다. 현재 스케치에는 GPS 수신 구현이 없으므로 별도로 연결/구현해야 합니다.
+Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](https://docs.arduino.cc/software/app-lab/bridge/bridge-api/)를 기준으로 합니다.
 
 ---
 
 ## 4. 실행 및 테스트 방법
 
 ### 4.1 PC 및 테스트 환경에서 단위 테스트 실행
-하드웨어 연결 없이 센서/GPS 기능과 MCU 방향 수신·초기화·실패/복구 시나리오를 검증할 수 있습니다.
+하드웨어 연결 없이 센서/GPS 기능, MCU 방향 수신·초기화·실패/복구 시나리오를 검증할 수 있습니다.
 
 ```bash
-python test_smart_goggles.py
+python3 -m unittest          # test_smart_goggles + test_gps (C++ 컴파일러가 있으면 gps_nmea.h 테스트도 실행)
 ```
+
+### 4.1.1 보드에서 GPS 자가진단 (USB + adb)
+```bash
+diagnostics/gps/run_selftest.sh                # 배선·수신 점검 (실내 가능)
+diagnostics/gps/run_selftest.sh --require-fix  # 야외: 위치 확정까지 점검
+```
+결선과 점검 기준은 `docs/hardware/wiring_guide.md`를 따릅니다.
 
 ### 4.2 메인 프로그램 직접 실행 (포그라운드)
 ```bash
@@ -167,8 +179,7 @@ sudo systemctl restart smart-goggles.service
    - MCU에 연결되어 `sketch.ino`의 Bridge(`read_gps`)로 전달되는지,
    - Linux 프로세서의 USB-to-Serial(`/dev/ttyACM0` 등)로 직접 연결되는지 확인 후 `config.py`의 `GPS_SOURCE` 조정 필요.
 2. **초기 절대 방위각(Initial Heading) 결정 방식**:
-   - MPU-6050은 지자기 센서가 없으므로 정지 상태에서 절대 방위각을 알 수 없습니다.
-   - MCU에 이미 유효한 방위각이 있으면 사용합니다. 없으면 출발 전 착용자의 실제 바라보는 방향을 확인해 `GOGGLES_INITIAL_HEADING`으로 설정해야 합니다. GPS 이동 방향에서 고글이 바라보는 방향을 자동 추정하지 않습니다.
+   - 3.1절 참고. MPU-9250은 나침반 보정으로 해결했습니다. 나침반이 없는 MPU-6050이면 걷기(GPS 진행 방향) 또는 `GOGGLES_INITIAL_HEADING`이 필요합니다.
 3. **자이로 드리프트 캘리브레이션**:
    - 센서 부착 방향 및 고글 착용 시 Z축이 상방을 향하는지 축 방향 일치 여부 확인 필요.
    - 장시간 주행 시 누적 오차를 줄이기 위해 정지 상태에서 `GYRO_Z_BIAS` 보정값 측정 권장.

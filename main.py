@@ -3,20 +3,24 @@ main.py - Arduino UNO Q Smart Goggles 메인 프로그램
 
 Arduino UNO Q(Linux 환경)에서 실행되는 메인 센서 수집, 방위각 계산,
 MCU 방향 수신 및 표준 CSV 자동 저장 프로그램입니다.
+방향(heading)은 MCU가 자이로·나침반·GPS 진행 방향을 합쳐 계산한 값만 사용하며,
+Python에서 자이로를 따로 적분하지 않습니다 (실제 안내와 기록 값이 같도록).
 
 Bridge 통신 규약:
   - imu_ready  -> bool   : 센서 I2C 응답 여부
   - read_imu   -> String : "ax,ay,az,gx,gy,gz,temp" (g, °/s, °C)
-  - read_pitch -> float  : 가속도 기반 피치 각도 (°)
-  - read_heading -> float: MCU의 진북 기준 시계방향 방위각, 미설정 시 -999
-  - set_heading(heading, bias_z) -> bool: 현재 자세의 기준 방위각과 바이어스 설정
-  - read_gps   -> String : "lat,lon" (확장 대비용)
+  - read_pitch -> float  : 가속도 기반 피치 각도 (°), 실패 시 -999
+  - read_heading -> float: MCU의 진북 기준 시계방향 방위각, 기준 없음 -999
+  - set_heading(heading) -> bool: 현재 바라보는 방위각을 MCU에 기준으로 설정
+  - read_gps   -> String : "lat,lon" (길안내에 쓸 수 있는 위치가 없으면 "")
+  - read_gps_status -> String : GPS 링크 상태·품질 (navigation.parse_gps_status 참고)
 """
 
 import os
 import sys
 import time
 import csv
+import json
 import logging
 import math
 from datetime import datetime
@@ -25,6 +29,7 @@ from typing import Optional, Dict, Any, Tuple
 # 프로젝트 모듈 임포트
 import config
 import navigation
+from compass_calibration import CALIBRATION_PATH, apply_calibration
 
 # Arduino app_utils 및 Bridge 로드 (실제 하드웨어 우선, 미지원 환경에서는 Mock 제공)
 try:
@@ -70,8 +75,6 @@ class SmartGogglesController:
         gps_source: str = config.GPS_SOURCE,
         bridge_instance: Any = Bridge
     ):
-        self.target_lat = target_lat
-        self.target_lon = target_lon
         if initial_heading is not None and (
             isinstance(initial_heading, bool)
             or not math.isfinite(initial_heading)
@@ -82,11 +85,13 @@ class SmartGogglesController:
             raise ValueError("자이로 바이어스는 유한한 값이어야 합니다.")
         if not math.isfinite(interval) or interval <= 0.0:
             raise ValueError("수집 주기는 0보다 큰 유한한 값이어야 합니다.")
+        self.target_lat = target_lat
+        self.target_lon = target_lon
         self.initial_heading = float(initial_heading) if initial_heading is not None else None
         self.current_heading: Optional[float] = None
         self._heading_established = False
         self.relative_yaw: float = 0.0
-        self.gyro_z_bias: float = float(gyro_z_bias)
+        self.gyro_z_bias: float = float(gyro_z_bias)   # 호환용. MCU가 자이로 영점을 직접 측정하므로 전달하지 않음
         self.csv_file = csv_file
         self.interval = interval
         self.gps_source = gps_source
@@ -95,19 +100,77 @@ class SmartGogglesController:
         self.last_time: Optional[float] = None
         self._is_running: bool = False
 
+        # GPS 링크 감시 상태
+        self.gps_status: Optional[Dict[str, Any]] = None
+        self._gps_link: Optional[str] = None
+        self._gps_mode: Optional[str] = None
+        self._gps_status_supported: Optional[bool] = None
+        self._gps_reminder_at: float = 0.0
+
+    GPS_REMINDER_INTERVAL_S = 60.0
+
+    def monitor_gps_link(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """
+        스케치의 read_gps_status로 GPS 링크 상태를 확인하고, 상태가 바뀌거나
+        문제가 이어지면 조치 안내를 로그로 남깁니다. CSV 형식에는 영향을 주지 않습니다.
+
+        Returns:
+            파싱된 상태 딕셔너리 (지원하지 않는 스케치이거나 실패하면 None)
+        """
+        if self.gps_source != "bridge" or self._gps_status_supported is False:
+            return None
+        now = time.monotonic() if now is None else now
+        try:
+            raw = self.bridge.call("read_gps_status")
+        except Exception as exc:
+            logger.debug("read_gps_status 호출 실패: %s", exc)
+            return None
+        status = navigation.parse_gps_status(raw)
+        if status is None:
+            if self._gps_status_supported is None:
+                self._gps_status_supported = False
+                logger.info("스케치가 read_gps_status를 제공하지 않아 GPS 링크 감시를 끕니다 (응답: %r)", raw)
+            return None
+        self._gps_status_supported = True
+        self.gps_status = status
+
+        if status["mode"] != self._gps_mode:
+            self._gps_mode = status["mode"]
+            if status["mode"] != "REAL":
+                logger.warning("GPS가 가상(%s) 모드입니다. 표시되는 위치는 실제 위치가 아닙니다.", status["mode"])
+
+        link = status["link"]
+        problem = link in ("NO_SIGNAL", "GARBLED")
+        changed = link != self._gps_link
+        reminder_due = problem and now >= self._gps_reminder_at
+        if changed or reminder_due:
+            self._gps_reminder_at = now + self.GPS_REMINDER_INTERVAL_S
+            detail = (
+                f"위성 {status['sats_used']}/{status['sats_view']} (사용/보임), HDOP {status['hdop']}, "
+                f"최고 CN0 {status['best_cn0']} dB-Hz, 수신 {status['rx_bytes']} B, "
+                f"문장 {status['sentences']}, 체크섬 오류 {status['checksum_errors']}, {status['baud']} baud"
+            )
+            message = f"GPS 링크 {self._gps_link or '-'} → {link}: {navigation.GPS_LINK_HINTS[link]} [{detail}]"
+            if problem or (link == "WEAK_FIX" and changed):
+                logger.warning(message)
+            else:
+                logger.info(message)
+        self._gps_link = link
+        return status
+
     def read_sensor(self) -> Dict[str, float]:
         """
-        Bridge.call을 통해 MPU-6050 센서 데이터를 수신합니다.
+        Bridge.call을 통해 IMU 센서 데이터를 수신합니다.
 
         Returns:
             ax, ay, az, gx, gy, gz, temp, pitch를 포함한 딕셔너리
 
         Raises:
-            RuntimeError: MPU-6050 응답 없음 또는 데이터 읽기 실패
+            RuntimeError: IMU 응답 없음 또는 데이터 읽기 실패
             ValueError: 센서 데이터 포맷 오류
         """
         if not self.bridge.call("imu_ready"):
-            raise RuntimeError("MPU-6050 응답 없음 (I2C 통신 확인 필요)")
+            raise RuntimeError("IMU 응답 없음 (I2C 통신 확인 필요)")
 
         raw_data = self.bridge.call("read_imu")
         if not raw_data:
@@ -212,7 +275,7 @@ class SmartGogglesController:
         )
 
     def read_heading(self) -> Optional[float]:
-        """MCU 방위각만 사용한다. 미설정(-999)과 통신/포맷 오류를 구분한다."""
+        """MCU 방위각만 사용한다. 기준 없음(-999)과 통신/형식 오류를 구분한다."""
         try:
             raw_heading = self.bridge.call("read_heading")
         except Exception as e:
@@ -233,20 +296,20 @@ class SmartGogglesController:
         self, gz: Optional[float] = None, dt: Optional[float] = None
     ) -> Tuple[Optional[float], float]:
         """
-        MCU에서 방향을 수신한다. 기존 호출 호환용 gz/dt는 적분에 사용하지 않는다.
-        relative_yaw는 연속 MCU 방위각 사이의 변화량만 추적하며,
-        기준/통신을 잃으면 초기화한다 (표본 사이 회전은 180도 미만이어야 함).
+        MCU에서 방향을 받는다. gz/dt는 기존 호출 호환용이며 적분에 쓰지 않는다.
+        relative_yaw는 연속한 MCU 방위각 사이의 변화량만 누적하고,
+        기준이나 통신을 잃으면 0으로 초기화한다 (표본 사이 회전은 180도 미만이어야 함).
         """
         previous_heading = self.current_heading
         self.current_heading = None
         try:
             heading = self.read_heading()
-            # 시작할 때 MCU에 기준이 없다면 사용자가 지정한 방향을 한 번 전달한다.
-            # 실행 중 기준이 사라지면 과거의 시작 방향을 재사용하지 않는다.
+            # 시작할 때 MCU에 기준이 없으면 사용자가 지정한 방향을 한 번만 전달한다.
+            # 실행 중 기준이 사라지면 과거의 시작 방향을 다시 쓰지 않는다.
             if heading is None and not self._heading_established and self.initial_heading is not None:
-                # 요청이 적용된 뒤 응답만 유실될 수 있으므로 전송 전에 재시도를 막는다.
+                # 요청이 적용된 뒤 응답만 유실될 수 있으므로, 보내기 전에 재시도를 막는다.
                 self._heading_established = True
-                acknowledged = self.bridge.call("set_heading", self.initial_heading, self.gyro_z_bias)
+                acknowledged = self.bridge.call("set_heading", self.initial_heading)
                 if acknowledged is not True:
                     raise RuntimeError("MCU set_heading 기준 방향 설정 실패: 스케치/센서 연결을 확인하세요.")
                 heading = self.read_heading()
@@ -349,7 +412,11 @@ class SmartGogglesController:
         }
 
         try:
-            # 1. IMU 및 GPS 데이터 수신
+            # 1. IMU 및 GPS 데이터 수신 (GPS 링크 감시는 실패해도 루프를 멈추지 않음)
+            try:
+                self.monitor_gps_link(now)
+            except Exception as exc:
+                logger.debug("GPS 링크 감시 실패: %s", exc)
             sensor_data = self.read_sensor()
             gps_data = self.read_gps()
 
@@ -380,7 +447,7 @@ class SmartGogglesController:
             else:
                 t_bearing = None
 
-            # 4. MCU의 현재 방위각 수신 (Python에서 자이로를 별도 적분하지 않음)
+            # 4. MCU의 현재 방위각 수신 (자이로·나침반·GPS 진행 방향을 MCU가 합친 값. Python에서 따로 적분하지 않음)
             c_heading, _ = self.update_heading()
             if c_heading is not None:
                 record["heading"] = c_heading
@@ -394,9 +461,9 @@ class SmartGogglesController:
             if c_heading is None:
                 record["status"] = "waiting_heading"
                 record["error"] = (
-                    "MCU 기준 방향 미설정/소실: 실제 바라보는 방위각을 확인한 뒤 "
-                    "GOGGLES_INITIAL_HEADING(0=진북, 90=동, 180=남, 270=서)을 설정하고 "
-                    "현재 자세에서 다시 시작하거나 MCU set_heading으로 재설정하세요."
+                    "MCU 기준 방향 미설정/소실: 나침반 보정(compass_calibration.py)을 하거나, "
+                    "GPS 위치가 잡힌 상태로 걷거나, 실제 바라보는 방위각을 확인한 뒤 "
+                    "GOGGLES_INITIAL_HEADING(0=진북, 90=동, 180=남, 270=서)을 설정하고 그 자세에서 다시 시작하세요."
                 )
             elif t_bearing is None:
                 record["status"] = "waiting_gps"
@@ -443,7 +510,7 @@ def calculate_target_bearing(current_lat: Optional[float], current_lon: Optional
 
 
 def update_heading(gz: Optional[float] = None, dt: Optional[float] = None) -> Tuple[Optional[float], float]:
-    """MCU 방향 수신 권장 함수 (gz/dt는 기존 호출 호환용)."""
+    """MCU 방향 수신 권장 함수 (gz/dt는 기존 호출 호환용)"""
     return _controller.update_heading(gz, dt)
 
 
@@ -466,16 +533,23 @@ def main(max_iterations: Optional[int] = None):
     logger.info(f"실행 환경: {'Arduino UNO Q Linux (Real)' if HAS_REAL_ARDUINO_ENV else 'PC / Mock Mode'}")
     logger.info(f"CSV 저장 경로: {config.CSV_FILE}")
     logger.info(f"목표 좌표: Lat {config.TARGET_LATITUDE}, Lon {config.TARGET_LONGITUDE}")
-    logger.info(f"초기 Heading: {config.INITIAL_HEADING} (MCU 기준 미설정 시에만 전달)")
-    if config.INITIAL_HEADING is None:
-        logger.info("MCU 방향을 우선 사용합니다. 기준이 없으면 GOGGLES_INITIAL_HEADING에 실제 시작 방위각을 설정하세요.")
+    logger.info(f"초기 Heading: {config.INITIAL_HEADING} (MCU에 기준이 없을 때만 한 번 전달)")
     logger.info(f"GPS 모드: {config.GPS_SOURCE}")
     logger.info("==========================================")
 
+    compass_pending = HAS_REAL_ARDUINO_ENV and CALIBRATION_PATH.exists()
+    compass_retry_at = 0.0
     last_status: Optional[str] = None
 
     def loop():
-        nonlocal last_status
+        nonlocal compass_pending, compass_retry_at, last_status
+        if compass_pending and time.monotonic() >= compass_retry_at:
+            try:
+                apply_calibration(Bridge, json.loads(CALIBRATION_PATH.read_text()))
+                compass_pending = False
+            except Exception as exc:
+                logger.warning("나침반 보정값 적용 대기: %s", exc)
+                compass_retry_at = time.monotonic() + 5.0
         record = _controller.step()
         if record["status"].startswith("waiting_") and record["status"] != last_status:
             logger.warning("%s: %s", record["status"], record["error"])

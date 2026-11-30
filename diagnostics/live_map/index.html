@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Goggles 실시간 디버깅 지도</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #2a2f3a; --text: #e6e8ee; --muted: #9aa3b2;
+    --fix: #22c55e; --weak: #f59e0b; --nofix: #9ca3af; --bad: #ef4444; --mock: #a855f7; --ref: #38bdf8; --target: #f43f5e;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+  .app { display: grid; grid-template-columns: 340px 1fr; height: 100%; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 14px 14px 24px; }
+  #map { height: 100%; }
+  h1 { font-size: 15px; margin: 0 0 2px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+  .conn { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--bad); flex: none; }
+  .dot.on { background: var(--fix); box-shadow: 0 0 0 3px rgba(34,197,94,.2); }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; color: #0b0d10; }
+  .hero { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+  .hint { color: var(--muted); font-size: 12px; margin: 4px 0 12px; min-height: 2.9em; }
+  section { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+  section h2 { font-size: 12px; color: var(--muted); font-weight: 600; margin: 0 0 6px; letter-spacing: .02em; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .big { font-size: 15px; font-weight: 600; }
+  input[type=text] { width: 100%; padding: 7px 8px; border-radius: 6px; border: 1px solid var(--line); background: #0f1115; color: var(--text);
+    font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  .row { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+  button { padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: #222734; color: var(--text); cursor: pointer; font-size: 12px; }
+  button:hover { background: #2b3142; }
+  button.active { border-color: var(--ref); color: var(--ref); }
+  label.chk { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+  .legend { display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; color: var(--muted); font-size: 12px; }
+  .sw { width: 12px; height: 12px; border-radius: 3px; margin-top: 2px; }
+  .warn { color: var(--weak); }
+  .arrow-icon { background: none; border: none; }
+  .raw { font-family: ui-monospace, Menlo, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+  @media (max-width: 800px) { .app { grid-template-columns: 1fr; grid-template-rows: 55vh 1fr; } aside { order: 2; border-right: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <h1>Smart Goggles 실시간 디버깅 지도</h1>
+    <div class="sub">임시 디버깅 도구 · 0.5초마다 갱신</div>
+
+    <div class="conn"><span class="dot" id="connDot"></span><span id="connText">연결 준비 중</span></div>
+
+    <div class="hero">
+      <span class="badge" id="linkBadge">—</span>
+      <span class="big" id="navState">—</span>
+    </div>
+    <div class="hint" id="linkHint"></div>
+
+    <section>
+      <h2>위치</h2>
+      <dl>
+        <dt>위도, 경도</dt><dd id="pos">—</dd>
+        <dt>위치 갱신</dt><dd id="fixAge">—</dd>
+        <dt>UTC</dt><dd id="utc">—</dd>
+        <dt>예상 오차 원 (HDOP×2.5 m)</dt><dd id="acc">—</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>위성 · 수신</h2>
+      <dl>
+        <dt>사용 / 보이는 위성</dt><dd id="sats">—</dd>
+        <dt>HDOP</dt><dd id="hdop">—</dd>
+        <dt>가장 강한 신호</dt><dd id="cn0">—</dd>
+        <dt>fix 품질</dt><dd id="quality">—</dd>
+        <dt>보드레이트 / 모드</dt><dd id="baud">—</dd>
+        <dt>수신 바이트 / 문장</dt><dd id="rx">—</dd>
+        <dt>체크섬 오류 / 버린 줄</dt><dd id="errs">—</dd>
+        <dt>버린 위치 점프</dt><dd id="jumps">—</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>방향 · 길안내</h2>
+      <dl>
+        <dt>heading (자이로)</dt><dd id="heading">—</dd>
+        <dt>나침반 (자북 / 진북)</dt><dd id="compass">—</dd>
+        <dt>목적지 방위각</dt><dd id="bearing">—</dd>
+        <dt>방향 오차 / 회전</dt><dd id="turn">—</dd>
+        <dt>목적지까지</dt><dd id="dist">—</dd>
+        <dt>pitch / 자이로 영점</dt><dd id="pitch">—</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>최근 60초 통계 (FIX만)</h2>
+      <dl>
+        <dt>평균 위치</dt><dd id="meanPos">—</dd>
+        <dt>흔들림 중앙값 / 95%</dt><dd id="spread">—</dd>
+        <dt>표본 수</dt><dd id="nSamples">—</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>기준점 (휴대폰 GPS 등)</h2>
+      <input type="text" id="refInput" placeholder="예: 37.496300, 126.957200">
+      <div class="row">
+        <button id="refSet">입력값으로 설정</button>
+        <button id="refPick">지도에서 찍기</button>
+        <button id="refClear">지우기</button>
+      </div>
+      <dl style="margin-top:8px">
+        <dt>현재 위치 → 기준점</dt><dd id="refNow">—</dd>
+        <dt>60초 평균 → 기준점</dt><dd id="refMean">—</dd>
+      </dl>
+    </section>
+
+    <section>
+      <h2>보기</h2>
+      <label class="chk"><input type="checkbox" id="follow" checked> 현재 위치 따라가기</label>
+      <label class="chk"><input type="checkbox" id="showTrail" checked> 경로 표시</label>
+      <label class="chk"><input type="checkbox" id="showTarget" checked> 목적지 선 표시</label>
+      <div class="row">
+        <button id="fitAll">전체 보기</button>
+        <button id="clearTrack">경로 지우기</button>
+        <button id="csv">CSV 다운로드</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>범례</h2>
+      <div class="legend">
+        <span class="sw" style="background:var(--fix)"></span><span>FIX: 길안내에 쓰는 위치</span>
+        <span class="sw" style="background:var(--weak)"></span><span>WEAK_FIX: 품질 미달 (위성 부족·HDOP 큼)</span>
+        <span class="sw" style="background:var(--nofix)"></span><span>위치 없음: 마지막 위치를 회색으로 표시</span>
+        <span class="sw" style="background:var(--mock)"></span><span>MOCK: 가상 GPS (실제 위치 아님)</span>
+        <span class="sw" style="background:var(--ref)"></span><span>기준점 / 60초 평균(속 빈 원)</span>
+        <span class="sw" style="background:var(--target)"></span><span>목적지</span>
+      </div>
+      <p class="hint" style="margin-top:8px">예상 오차 원은 위성 배치(HDOP)만으로 계산한 값입니다. 반사 신호(멀티패스) 오차는 반영되지 않아 실제 오차가 더 클 수 있습니다.</p>
+    </section>
+
+    <section>
+      <h2>원본 응답</h2>
+      <div class="raw" id="raw">—</div>
+    </section>
+  </aside>
+  <div id="map"></div>
+</div>
+
+<script>
+(() => {
+  const COLORS = { FIX: "#22c55e", WEAK_FIX: "#f59e0b", NO_FIX: "#9ca3af", GARBLED: "#ef4444", NO_SIGNAL: "#ef4444", MOCK: "#a855f7" };
+  const HINTS = {
+    NO_SIGNAL: "GPS에서 데이터가 전혀 안 옴 → 모듈 전원, 'GPS TX → 보드 D0' 배선 확인",
+    GARBLED: "데이터는 오는데 문장이 깨짐 → 보드레이트·노이즈 (펌웨어가 보드레이트 자동 탐색 중일 수 있음)",
+    NO_FIX: "수신은 정상, 위치 계산 대기 중 → 하늘이 트인 곳에서 대기",
+    WEAK_FIX: "위치는 있지만 위성 수 또는 HDOP 기준 미달 → 길안내 일시 중지",
+    FIX: "위치 확정, 길안내에 사용 중",
+  };
+  const TURN = { "-2": "왼쪽 크게", "-1": "왼쪽 조금", "0": "직진", "1": "오른쪽 조금", "2": "오른쪽 크게", "3": "뒤로" };
+  const $ = (id) => document.getElementById(id);
+  const fmt = (v, d = 1, unit = "") => (v === null || v === undefined || Number.isNaN(v)) ? "—" : `${Number(v).toFixed(d)}${unit}`;
+
+  // ── 지도 ──
+  const map = L.map("map", { zoomControl: true }).setView([37.4963, 126.9572], 17);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 20, maxNativeZoom: 19, attribution: "&copy; OpenStreetMap contributors",
+  }).addTo(map);
+  L.control.scale({ imperial: false }).addTo(map);
+
+  const arrowIcon = (color, heading, hasHeading) => L.divIcon({
+    className: "arrow-icon", iconSize: [44, 44], iconAnchor: [22, 22],
+    html: `<svg width="44" height="44" viewBox="-22 -22 44 44" style="transform: rotate(${hasHeading ? heading : 0}deg)">
+      <circle r="9" fill="${color}" stroke="#fff" stroke-width="2.5"/>
+      ${hasHeading ? `<path d="M0,-21 L7,-9 L-7,-9 Z" fill="${color}" stroke="#fff" stroke-width="1.5"/>` : ""}
+    </svg>`,
+  });
+
+  const accCircle = L.circle([0, 0], { radius: 1, color: "#22c55e", weight: 1, fillOpacity: 0.08 }).addTo(map);
+  const posMarker = L.marker([0, 0], { icon: arrowIcon("#9ca3af", 0, false), zIndexOffset: 1000 }).addTo(map);
+  const trail = L.polyline([], { color: "#60a5fa", weight: 3, opacity: 0.7 }).addTo(map);
+  const trailDots = L.layerGroup().addTo(map);
+  const targetMarker = L.circleMarker([0, 0], { radius: 8, color: "#fff", weight: 2, fillColor: "#f43f5e", fillOpacity: 1 })
+    .bindTooltip("목적지").addTo(map);
+  const targetLine = L.polyline([], { color: "#f43f5e", weight: 2, dashArray: "6 6", opacity: 0.8 }).addTo(map);
+  const meanMarker = L.circleMarker([0, 0], { radius: 7, color: "#38bdf8", weight: 3, fill: false }).bindTooltip("최근 60초 평균").addTo(map);
+  const refMarker = L.circleMarker([0, 0], { radius: 7, color: "#fff", weight: 2, fillColor: "#38bdf8", fillOpacity: 1 }).bindTooltip("기준점");
+  const refLine = L.polyline([], { color: "#38bdf8", weight: 2, dashArray: "2 6" });
+
+  let track = [];          // {t, lat, lon, link, ...}
+  let lastT = 0;
+  let lastPos = null;
+  let firstFix = true;
+  let pickMode = false;
+  let ref = JSON.parse(localStorage.getItem("goggles.ref") || "null");
+
+  // ── 거리·방향 계산 ──
+  const R = 6371000, rad = (d) => d * Math.PI / 180, deg = (r) => r * 180 / Math.PI;
+  function distance(a, b) {
+    const dphi = rad(b.lat - a.lat), dl = rad(b.lon - a.lon);
+    const h = Math.sin(dphi / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dl / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  }
+  function bearing(a, b) {
+    const y = Math.sin(rad(b.lon - a.lon)) * Math.cos(rad(b.lat));
+    const x = Math.cos(rad(a.lat)) * Math.sin(rad(b.lat)) - Math.sin(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.cos(rad(b.lon - a.lon));
+    return (deg(Math.atan2(y, x)) + 360) % 360;
+  }
+  const DIRS = ["북", "북동", "동", "남동", "남", "남서", "서", "북서"];
+  const dirName = (b) => DIRS[Math.round(b / 45) % 8];
+  function offsetText(from, to) {
+    if (!from || !to) return "—";
+    const d = distance(from, to), b = bearing(from, to);
+    const north = (to.lat - from.lat) * 111320, east = (to.lon - from.lon) * 111320 * Math.cos(rad(from.lat));
+    return `${d.toFixed(1)} m ${dirName(b)} (${b.toFixed(0)}°) · 남북 ${north >= 0 ? "+" : ""}${north.toFixed(1)} / 동서 ${east >= 0 ? "+" : ""}${east.toFixed(1)} m`;
+  }
+
+  function stats() {
+    const now = track.length ? track[track.length - 1].t : 0;
+    const pts = track.filter((p) => p.link === "FIX" && now - p.t <= 60);
+    if (pts.length < 2) return null;
+    const mean = { lat: pts.reduce((s, p) => s + p.lat, 0) / pts.length, lon: pts.reduce((s, p) => s + p.lon, 0) / pts.length };
+    const d = pts.map((p) => distance(mean, p)).sort((a, b) => a - b);
+    return { mean, n: pts.length, med: d[Math.floor(d.length / 2)], p95: d[Math.max(0, Math.ceil(d.length * 0.95) - 1)] };
+  }
+
+  // ── 기준점 ──
+  function setRef(next) {
+    ref = next;
+    if (ref) {
+      localStorage.setItem("goggles.ref", JSON.stringify(ref));
+      $("refInput").value = `${ref.lat.toFixed(6)}, ${ref.lon.toFixed(6)}`;
+      refMarker.setLatLng([ref.lat, ref.lon]).addTo(map);
+      refLine.addTo(map);
+    } else {
+      localStorage.removeItem("goggles.ref");
+      map.removeLayer(refMarker); map.removeLayer(refLine);
+    }
+  }
+  $("refSet").onclick = () => {
+    const m = $("refInput").value.match(/(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)/);
+    if (!m) { alert("'위도, 경도' 형식으로 입력하세요"); return; }
+    setRef({ lat: parseFloat(m[1]), lon: parseFloat(m[2]) });
+  };
+  $("refPick").onclick = () => { pickMode = !pickMode; $("refPick").classList.toggle("active", pickMode); };
+  $("refClear").onclick = () => setRef(null);
+  map.on("click", (e) => {
+    if (!pickMode) return;
+    pickMode = false; $("refPick").classList.remove("active");
+    setRef({ lat: e.latlng.lat, lon: e.latlng.lng });
+  });
+  if (ref) setRef(ref);
+
+  // ── 버튼 ──
+  $("clearTrack").onclick = async () => { await fetch("/api/clear", { method: "POST" }); track = []; trailDots.clearLayers(); trail.setLatLngs([]); };
+  $("csv").onclick = () => { window.location = "/api/track.csv"; };
+  $("fitAll").onclick = () => {
+    const pts = track.map((p) => [p.lat, p.lon]);
+    if (ref) pts.push([ref.lat, ref.lon]);
+    if (pts.length) map.fitBounds(L.latLngBounds(pts).pad(0.2), { maxZoom: 19 });
+  };
+  $("showTrail").onchange = (e) => { [trail, trailDots].forEach((l) => e.target.checked ? l.addTo(map) : map.removeLayer(l)); };
+  $("showTarget").onchange = (e) => { [targetMarker, targetLine].forEach((l) => e.target.checked ? l.addTo(map) : map.removeLayer(l)); };
+
+  function addTrackPoint(p) {
+    track.push(p);
+    if (track.length > 7200) track.shift();
+    trail.addLatLng([p.lat, p.lon]);
+    const color = p.mock ? COLORS.MOCK : (COLORS[p.link] || COLORS.NO_FIX);
+    L.circleMarker([p.lat, p.lon], { radius: 2, color, weight: 0, fillOpacity: 0.9 }).addTo(trailDots);
+  }
+
+  // ── 화면 갱신 ──
+  function render(state) {
+    $("connDot").classList.toggle("on", state.connected);
+    $("connText").textContent = state.connected ? `수신 중 · ${fmt(state.age_s, 1)}초 전` : state.message;
+    const s = state.sample;
+    if (state.target) {
+      targetMarker.setLatLng([state.target.lat, state.target.lon]);
+    }
+    if (!s) return;
+    const nav = s.nav || {}, gps = s.gps || {}, compass = s.compass || {};
+    const mock = !!nav.mock || gps.mode === "MOCK" || gps.mode === "AUTO";
+    const link = gps.link || (nav.lat != null ? "FIX" : "NO_FIX");
+    const color = mock ? COLORS.MOCK : (COLORS[link] || COLORS.NO_FIX);
+
+    $("linkBadge").textContent = mock ? `MOCK · ${link}` : link;
+    $("linkBadge").style.background = color;
+    $("navState").textContent = nav.state || "—";
+    $("linkHint").textContent = mock ? "가상 GPS 사용 중: 지도 위치는 실제 위치가 아닙니다" : (HINTS[link] || "");
+
+    const hasPos = nav.lat != null && nav.lon != null;
+    if (hasPos) lastPos = { lat: nav.lat, lon: nav.lon };
+    $("pos").textContent = hasPos ? `${nav.lat.toFixed(6)}, ${nav.lon.toFixed(6)}` : (lastPos ? `(마지막) ${lastPos.lat.toFixed(6)}, ${lastPos.lon.toFixed(6)}` : "—");
+    $("fixAge").textContent = gps.fix_age_ms != null ? `${(gps.fix_age_ms / 1000).toFixed(1)}초 전` : "—";
+    $("utc").textContent = gps.utc ? `${gps.utc.slice(0, 2)}:${gps.utc.slice(2, 4)}:${gps.utc.slice(4, 6)}` : "—";
+    const accR = gps.hdop && gps.hdop < 50 ? Math.max(3, gps.hdop * 2.5) : null;
+    $("acc").textContent = accR ? `반경 ${accR.toFixed(1)} m` : "—";
+
+    $("sats").textContent = `${gps.sats_used ?? nav.sats ?? "—"} / ${gps.sats_view ?? "—"}`;
+    $("hdop").textContent = gps.hdop != null ? gps.hdop.toFixed(2) : "—";
+    $("cn0").textContent = gps.best_cn0 != null ? `${gps.best_cn0} dB-Hz${gps.best_cn0 && gps.best_cn0 < 42 ? " (낮음)" : ""}` : "—";
+    $("cn0").className = gps.best_cn0 && gps.best_cn0 < 42 ? "warn" : "";
+    $("quality").textContent = gps.quality ?? "—";
+    $("baud").textContent = `${gps.baud ?? "—"} / ${gps.mode ?? "—"}`;
+    $("rx").textContent = `${gps.rx_bytes ?? "—"} / ${gps.sentences ?? "—"}`;
+    $("errs").textContent = `${gps.checksum_errors ?? "—"} / ${gps.dropped_lines ?? "—"}`;
+    $("jumps").textContent = gps.jump_rejects ?? "—";
+
+    $("heading").textContent = fmt(nav.heading, 1, "°");
+    $("compass").textContent = `${fmt(compass.magnetic, 1, "°")} / ${fmt(compass.true, 1, "°")}${compass.calibrated === false ? " (보정 안 됨)" : ""}`;
+    $("bearing").textContent = fmt(nav.bearing, 1, "°");
+    $("turn").textContent = nav.error != null ? `${nav.error > 0 ? "+" : ""}${nav.error.toFixed(1)}° · ${TURN[String(nav.turn)] ?? "—"}` : "—";
+    $("dist").textContent = nav.distance != null ? (nav.distance >= 1000 ? `${(nav.distance / 1000).toFixed(2)} km` : `${nav.distance.toFixed(1)} m`) : "—";
+    $("pitch").textContent = `${fmt(s.pitch, 1, "°")} / ${nav.cal ? "OK" : "측정 전"}`;
+    $("raw").textContent = `nav: ${s.raw.nav}\ngps: ${s.raw.gps}\ncompass: ${s.raw.compass}`;
+
+    // 지도
+    if (lastPos) {
+      const hasHeading = nav.heading != null;
+      posMarker.setIcon(arrowIcon(hasPos ? color : COLORS.NO_FIX, nav.heading || 0, hasHeading));
+      posMarker.setLatLng([lastPos.lat, lastPos.lon]);
+      if (accR && hasPos) accCircle.setLatLng([lastPos.lat, lastPos.lon]).setRadius(accR).setStyle({ color, fillColor: color, opacity: 0.8 });
+      else accCircle.setRadius(0);
+      targetLine.setLatLngs(state.target ? [[lastPos.lat, lastPos.lon], [state.target.lat, state.target.lon]] : []);
+      if (ref) refLine.setLatLngs([[lastPos.lat, lastPos.lon], [ref.lat, ref.lon]]);
+      if (firstFix) { map.setView([lastPos.lat, lastPos.lon], 18); firstFix = false; }
+      else if ($("follow").checked && hasPos) map.panTo([lastPos.lat, lastPos.lon], { animate: true, duration: 0.3 });
+    }
+    if (hasPos && s.t > lastT) {
+      addTrackPoint({ t: s.t, lat: nav.lat, lon: nav.lon, link, mock: nav.mock });
+    }
+    lastT = Math.max(lastT, s.t);
+
+    const st = stats();
+    if (st) {
+      meanMarker.setLatLng([st.mean.lat, st.mean.lon]);
+      $("meanPos").textContent = `${st.mean.lat.toFixed(6)}, ${st.mean.lon.toFixed(6)}`;
+      $("spread").textContent = `${st.med.toFixed(1)} m / ${st.p95.toFixed(1)} m`;
+      $("nSamples").textContent = st.n;
+    } else {
+      $("meanPos").textContent = "—"; $("spread").textContent = "—"; $("nSamples").textContent = "0";
+    }
+    $("refNow").textContent = ref && hasPos ? offsetText(lastPos, ref) : "—";
+    $("refMean").textContent = ref && st ? offsetText(st.mean, ref) : "—";
+  }
+
+  async function loadTrack() {
+    try {
+      const pts = await (await fetch("/api/track")).json();
+      pts.forEach(addTrackPoint);
+      if (pts.length) lastT = pts[pts.length - 1].t;
+    } catch (e) { /* 서버 재시작 직후 */ }
+  }
+
+  async function poll() {
+    try {
+      render(await (await fetch("/api/state", { cache: "no-store" })).json());
+    } catch (e) {
+      $("connDot").classList.remove("on");
+      $("connText").textContent = "디버깅 서버(server.py)에 연결할 수 없음";
+    }
+    setTimeout(poll, 500);
+  }
+
+  loadTrack().then(poll);
+})();
+</script>
+</body>
+</html>

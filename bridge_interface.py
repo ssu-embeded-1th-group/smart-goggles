@@ -40,7 +40,7 @@ class MockBridge:
         self._handlers["set_heading"] = self._set_heading
         self._handlers["read_gps"] = lambda: ""  # 기본적으로 sketch.ino에 없으므로 빈 문자열
 
-    def _set_heading(self, heading: float, bias_z: float) -> bool:
+    def _set_heading(self, heading: float) -> bool:
         """실제 MCU처럼 명시적으로 기준을 받은 뒤에만 방위각을 제공한다."""
         self._heading = heading
         return True

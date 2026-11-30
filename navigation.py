@@ -268,3 +268,52 @@ def parse_gps_data(raw_data: Any) -> Optional[Tuple[float, float]]:
                 return None
 
     return None
+
+
+# ==============================================================================
+# GPS 수신 상태 (sketch.ino의 read_gps_status)
+# ==============================================================================
+GPS_STATUS_FIELDS = (
+    "link", "mode", "baud", "rx_bytes", "sentences", "checksum_errors", "dropped_lines",
+    "quality", "sats_used", "sats_view", "best_cn0", "hdop", "fix_age_ms", "utc", "jump_rejects",
+)
+GPS_LINK_STATES = ("NO_SIGNAL", "GARBLED", "NO_FIX", "WEAK_FIX", "FIX")
+_GPS_STATUS_INT_FIELDS = (
+    "baud", "rx_bytes", "sentences", "checksum_errors", "dropped_lines",
+    "quality", "sats_used", "sats_view", "best_cn0", "fix_age_ms", "jump_rejects",
+)
+
+# 링크 상태별 현장 조치 안내 (로그에 그대로 남김)
+GPS_LINK_HINTS = {
+    "NO_SIGNAL": "GPS에서 데이터가 전혀 들어오지 않음. 모듈 전원(VCC/GND)과 'GPS TX → 보드 D0(RX)' 배선을 확인하세요 "
+                 "(TX를 D1에 꽂으면 이 상태가 됩니다).",
+    "GARBLED": "데이터는 들어오지만 NMEA 문장이 깨짐. 보드레이트 불일치 또는 노이즈입니다 "
+               "(스케치가 보드레이트를 자동으로 바꿔 보는 중일 수 있습니다).",
+    "NO_FIX": "NMEA 수신 정상, 위치 계산 대기 중. 하늘이 트인 곳에서 1~5분 기다리세요.",
+    "WEAK_FIX": "위치는 있지만 위성 수 또는 HDOP가 기준에 못 미쳐 길안내를 멈췄습니다.",
+    "FIX": "위치 확정, 길안내에 사용 중.",
+}
+
+
+def parse_gps_status(raw_data: Any) -> Optional[Dict[str, Any]]:
+    """
+    read_gps_status 응답을 딕셔너리로 변환합니다.
+
+    형식: "link,mode,baud,rx_bytes,sentences,checksum_err,dropped,quality,sats_used,
+           sats_view,best_cn0,hdop,fix_age_ms,utc,jump_rejects"
+    빈칸은 None. 형식이 맞지 않으면 None을 반환합니다.
+    """
+    if not isinstance(raw_data, str):
+        return None
+    parts = [p.strip() for p in raw_data.strip().split(",")]
+    if len(parts) != len(GPS_STATUS_FIELDS) or parts[0] not in GPS_LINK_STATES:
+        return None
+    status: Dict[str, Any] = dict(zip(GPS_STATUS_FIELDS, parts))
+    try:
+        for key in _GPS_STATUS_INT_FIELDS:
+            status[key] = int(status[key]) if status[key] != "" else None
+        status["hdop"] = float(status["hdop"]) if status["hdop"] != "" else None
+    except ValueError:
+        return None
+    status["utc"] = status["utc"] or None
+    return status
