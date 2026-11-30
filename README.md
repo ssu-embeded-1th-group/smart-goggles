@@ -47,7 +47,12 @@ inu_log.csv 파일과 simulate.py 는 테스트용 파일입니다. 실제로 �
 | `smart-goggles.service` | systemd 등록용 서비스 유닛 파일 |
 | `install_autostart.sh` | 보드에서 원클릭으로 systemd 서비스를 등록 및 활성화하는 스크립트 |
 | `test_smart_goggles.py` | 12가지 요구 항목에 대한 단위 및 통합 테스트 스위트 |
-| `sketch/sketch.ino` | MCU (STM32U585) 펌웨어: MPU-6050 읽기 및 Bridge RPC 제공 |
+| `sketch/sketch.ino` | MCU (STM32U585) 펌웨어: IMU, GPS, OLED, 진동모터, 길안내, Bridge RPC 제공 |
+| `sketch/gps_nmea.h` | GPS NMEA 해석·품질 판정 (하드웨어 의존 없음, PC에서 단위 테스트) |
+| `tests/gps_nmea_test.cpp` | `gps_nmea.h` C++ 단위 테스트 (실측 NMEA 문장 사용) |
+| `test_gps.py` | GPS 테스트: C++ 파서 빌드·실행, `read_gps_status` 파싱, GPS 링크 감시 로그 |
+| `docs/hardware/wiring_guide.md` | **하드웨어 결선·조립·출하 점검·고장 진단 가이드** |
+| `diagnostics/gps/run_selftest.sh` | PC에서 adb로 실행하는 GPS 자가진단 (출하 점검용) |
 | `analysis/analyze_csv.py` | 팀 표준 CSV 및 imu_log 분석 도구 |
 | `analysis/simulate.py` | 가상 센서 데이터 시뮬레이션 스크립트 |
 
@@ -80,8 +85,15 @@ export GOGGLES_GYRO_Z_BIAS=0.0
 하드웨어 연결 없이도 12가지 핵심 기능과 모의(Mock) 시나리오를 즉시 검증할 수 있습니다.
 
 ```bash
-python test_smart_goggles.py
+python3 -m unittest          # test_smart_goggles + test_gps (C++ 컴파일러가 있으면 gps_nmea.h 테스트도 실행)
 ```
+
+### 4.1.1 보드에서 GPS 자가진단 (USB + adb)
+```bash
+diagnostics/gps/run_selftest.sh                # 배선·수신 점검 (실내 가능)
+diagnostics/gps/run_selftest.sh --require-fix  # 야외: 위치 확정까지 점검
+```
+결선과 점검 기준은 `docs/hardware/wiring_guide.md`를 따릅니다.
 
 ### 4.2 메인 프로그램 직접 실행 (포그라운드)
 ```bash

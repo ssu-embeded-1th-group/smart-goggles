@@ -8,13 +8,15 @@ Bridge 통신 규약:
   - imu_ready  -> bool   : 센서 I2C 응답 여부
   - read_imu   -> String : "ax,ay,az,gx,gy,gz,temp" (g, °/s, °C)
   - read_pitch -> float  : 가속도 기반 피치 각도 (°)
-  - read_gps   -> String : "lat,lon" (확장 대비용)
+  - read_gps   -> String : "lat,lon" (길안내에 쓸 수 있는 위치가 없으면 "")
+  - read_gps_status -> String : GPS 링크 상태·품질 (navigation.parse_gps_status 참고)
 """
 
 import os
 import sys
 import time
 import csv
+import json
 import logging
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
@@ -22,6 +24,7 @@ from typing import Optional, Dict, Any, Tuple
 # 프로젝트 모듈 임포트
 import config
 import navigation
+from compass_calibration import CALIBRATION_PATH, apply_calibration
 
 # Arduino app_utils 및 Bridge 로드 (실제 하드웨어 우선, 미지원 환경에서는 Mock 제공)
 try:
@@ -80,19 +83,77 @@ class SmartGogglesController:
         self.last_time: Optional[float] = None
         self._is_running: bool = False
 
+        # GPS 링크 감시 상태
+        self.gps_status: Optional[Dict[str, Any]] = None
+        self._gps_link: Optional[str] = None
+        self._gps_mode: Optional[str] = None
+        self._gps_status_supported: Optional[bool] = None
+        self._gps_reminder_at: float = 0.0
+
+    GPS_REMINDER_INTERVAL_S = 60.0
+
+    def monitor_gps_link(self, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """
+        스케치의 read_gps_status로 GPS 링크 상태를 확인하고, 상태가 바뀌거나
+        문제가 이어지면 조치 안내를 로그로 남깁니다. CSV 형식에는 영향을 주지 않습니다.
+
+        Returns:
+            파싱된 상태 딕셔너리 (지원하지 않는 스케치이거나 실패하면 None)
+        """
+        if self.gps_source != "bridge" or self._gps_status_supported is False:
+            return None
+        now = time.monotonic() if now is None else now
+        try:
+            raw = self.bridge.call("read_gps_status")
+        except Exception as exc:
+            logger.debug("read_gps_status 호출 실패: %s", exc)
+            return None
+        status = navigation.parse_gps_status(raw)
+        if status is None:
+            if self._gps_status_supported is None:
+                self._gps_status_supported = False
+                logger.info("스케치가 read_gps_status를 제공하지 않아 GPS 링크 감시를 끕니다 (응답: %r)", raw)
+            return None
+        self._gps_status_supported = True
+        self.gps_status = status
+
+        if status["mode"] != self._gps_mode:
+            self._gps_mode = status["mode"]
+            if status["mode"] != "REAL":
+                logger.warning("GPS가 가상(%s) 모드입니다. 표시되는 위치는 실제 위치가 아닙니다.", status["mode"])
+
+        link = status["link"]
+        problem = link in ("NO_SIGNAL", "GARBLED")
+        changed = link != self._gps_link
+        reminder_due = problem and now >= self._gps_reminder_at
+        if changed or reminder_due:
+            self._gps_reminder_at = now + self.GPS_REMINDER_INTERVAL_S
+            detail = (
+                f"위성 {status['sats_used']}/{status['sats_view']} (사용/보임), HDOP {status['hdop']}, "
+                f"최고 CN0 {status['best_cn0']} dB-Hz, 수신 {status['rx_bytes']} B, "
+                f"문장 {status['sentences']}, 체크섬 오류 {status['checksum_errors']}, {status['baud']} baud"
+            )
+            message = f"GPS 링크 {self._gps_link or '-'} → {link}: {navigation.GPS_LINK_HINTS[link]} [{detail}]"
+            if problem or (link == "WEAK_FIX" and changed):
+                logger.warning(message)
+            else:
+                logger.info(message)
+        self._gps_link = link
+        return status
+
     def read_sensor(self) -> Dict[str, float]:
         """
-        Bridge.call을 통해 MPU-6050 센서 데이터를 수신합니다.
+        Bridge.call을 통해 IMU 센서 데이터를 수신합니다.
 
         Returns:
             ax, ay, az, gx, gy, gz, temp, pitch를 포함한 딕셔너리
 
         Raises:
-            RuntimeError: MPU-6050 응답 없음 또는 데이터 읽기 실패
+            RuntimeError: IMU 응답 없음 또는 데이터 읽기 실패
             ValueError: 센서 데이터 포맷 오류
         """
         if not self.bridge.call("imu_ready"):
-            raise RuntimeError("MPU-6050 응답 없음 (I2C 통신 확인 필요)")
+            raise RuntimeError("IMU 응답 없음 (I2C 통신 확인 필요)")
 
         raw_data = self.bridge.call("read_imu")
         if not raw_data:
@@ -194,7 +255,7 @@ class SmartGogglesController:
 
     def update_heading(self, gz: float, dt: float) -> Tuple[Optional[float], float]:
         """
-        MPU-6050의 Z축 각속도(deg/s)를 적분하여 방향을 갱신합니다.
+        IMU의 Z축 각속도(deg/s)를 적분하여 방향을 갱신합니다.
 
         Returns:
             (current_heading, relative_yaw)
@@ -299,7 +360,11 @@ class SmartGogglesController:
         }
 
         try:
-            # 1. IMU 및 GPS 데이터 수신
+            # 1. IMU 및 GPS 데이터 수신 (GPS 링크 감시는 실패해도 루프를 멈추지 않음)
+            try:
+                self.monitor_gps_link(now)
+            except Exception as exc:
+                logger.debug("GPS 링크 감시 실패: %s", exc)
             sensor_data = self.read_sensor()
             gps_data = self.read_gps()
 
@@ -330,8 +395,17 @@ class SmartGogglesController:
             else:
                 t_bearing = None
 
-            # 4. 자이로 Heading 갱신
+            # 4. 진북 나침반이 있으면 자이로 계산의 기준 방향을 갱신한다.
             c_heading, _ = self.update_heading(sensor_data["gz"], dt)
+            if HAS_REAL_ARDUINO_ENV:
+                try:
+                    compass = self.bridge.call("read_compass")
+                    if compass:
+                        _, true_heading, _ = compass.split(",")
+                        if true_heading:
+                            c_heading = self.current_heading = float(true_heading)
+                except Exception as exc:
+                    logger.debug("나침반 방위각 수신 실패: %s", exc)
             if c_heading is not None:
                 record["heading"] = c_heading
 
@@ -407,7 +481,18 @@ def main(max_iterations: Optional[int] = None):
     logger.info(f"GPS 모드: {config.GPS_SOURCE}")
     logger.info("==========================================")
 
+    compass_pending = HAS_REAL_ARDUINO_ENV and CALIBRATION_PATH.exists()
+    compass_retry_at = 0.0
+
     def loop():
+        nonlocal compass_pending, compass_retry_at
+        if compass_pending and time.monotonic() >= compass_retry_at:
+            try:
+                apply_calibration(Bridge, json.loads(CALIBRATION_PATH.read_text()))
+                compass_pending = False
+            except Exception as exc:
+                logger.warning("나침반 보정값 적용 대기: %s", exc)
+                compass_retry_at = time.monotonic() + 5.0
         _controller.step()
         time.sleep(config.LOOP_INTERVAL)
 
