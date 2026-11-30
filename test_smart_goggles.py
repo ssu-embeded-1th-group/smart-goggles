@@ -127,7 +127,7 @@ class TestSmartGoggles(unittest.TestCase):
     # 4. IMU 연결 실패 테스트
     # --------------------------------------------------------------------------
     def test_04_imu_connection_failure(self):
-        """MPU-6050 연결 실패(I2C 미응답 또는 빈 데이터) 시 예외 처리 및 에러 기록 검증"""
+        """IMU 연결 실패(I2C 미응답 또는 빈 데이터) 시 예외 처리 및 에러 기록 검증"""
         # 1) imu_ready가 False 반환
         self.mock_bridge.set_handler("imu_ready", lambda: False)
         controller = SmartGogglesController(
@@ -139,7 +139,7 @@ class TestSmartGoggles(unittest.TestCase):
 
         rec = controller.step()
         self.assertEqual(rec["status"], "error")
-        self.assertIn("MPU-6050 응답 없음", rec["error"])
+        self.assertIn("IMU 응답 없음", rec["error"])
 
         # 2) imu_ready는 True이나 read_imu가 빈 문자열 반환
         self.mock_bridge.set_handler("imu_ready", lambda: True)

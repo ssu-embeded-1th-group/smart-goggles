@@ -15,6 +15,7 @@ import os
 import sys
 import time
 import csv
+import json
 import logging
 from datetime import datetime
 from typing import Optional, Dict, Any, Tuple
@@ -22,6 +23,7 @@ from typing import Optional, Dict, Any, Tuple
 # 프로젝트 모듈 임포트
 import config
 import navigation
+from compass_calibration import CALIBRATION_PATH, apply_calibration
 
 # Arduino app_utils 및 Bridge 로드 (실제 하드웨어 우선, 미지원 환경에서는 Mock 제공)
 try:
@@ -82,17 +84,17 @@ class SmartGogglesController:
 
     def read_sensor(self) -> Dict[str, float]:
         """
-        Bridge.call을 통해 MPU-6050 센서 데이터를 수신합니다.
+        Bridge.call을 통해 IMU 센서 데이터를 수신합니다.
 
         Returns:
             ax, ay, az, gx, gy, gz, temp, pitch를 포함한 딕셔너리
 
         Raises:
-            RuntimeError: MPU-6050 응답 없음 또는 데이터 읽기 실패
+            RuntimeError: IMU 응답 없음 또는 데이터 읽기 실패
             ValueError: 센서 데이터 포맷 오류
         """
         if not self.bridge.call("imu_ready"):
-            raise RuntimeError("MPU-6050 응답 없음 (I2C 통신 확인 필요)")
+            raise RuntimeError("IMU 응답 없음 (I2C 통신 확인 필요)")
 
         raw_data = self.bridge.call("read_imu")
         if not raw_data:
@@ -194,7 +196,7 @@ class SmartGogglesController:
 
     def update_heading(self, gz: float, dt: float) -> Tuple[Optional[float], float]:
         """
-        MPU-6050의 Z축 각속도(deg/s)를 적분하여 방향을 갱신합니다.
+        IMU의 Z축 각속도(deg/s)를 적분하여 방향을 갱신합니다.
 
         Returns:
             (current_heading, relative_yaw)
@@ -330,8 +332,17 @@ class SmartGogglesController:
             else:
                 t_bearing = None
 
-            # 4. 자이로 Heading 갱신
+            # 4. 진북 나침반이 있으면 자이로 계산의 기준 방향을 갱신한다.
             c_heading, _ = self.update_heading(sensor_data["gz"], dt)
+            if HAS_REAL_ARDUINO_ENV:
+                try:
+                    compass = self.bridge.call("read_compass")
+                    if compass:
+                        _, true_heading, _ = compass.split(",")
+                        if true_heading:
+                            c_heading = self.current_heading = float(true_heading)
+                except Exception as exc:
+                    logger.debug("나침반 방위각 수신 실패: %s", exc)
             if c_heading is not None:
                 record["heading"] = c_heading
 
@@ -407,7 +418,18 @@ def main(max_iterations: Optional[int] = None):
     logger.info(f"GPS 모드: {config.GPS_SOURCE}")
     logger.info("==========================================")
 
+    compass_pending = HAS_REAL_ARDUINO_ENV and CALIBRATION_PATH.exists()
+    compass_retry_at = 0.0
+
     def loop():
+        nonlocal compass_pending, compass_retry_at
+        if compass_pending and time.monotonic() >= compass_retry_at:
+            try:
+                apply_calibration(Bridge, json.loads(CALIBRATION_PATH.read_text()))
+                compass_pending = False
+            except Exception as exc:
+                logger.warning("나침반 보정값 적용 대기: %s", exc)
+                compass_retry_at = time.monotonic() + 5.0
         _controller.step()
         time.sleep(config.LOOP_INTERVAL)
 

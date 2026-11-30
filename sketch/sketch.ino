@@ -1,17 +1,17 @@
 /*
  * sketch.ino  —  Arduino UNO Q (MCU 쪽, STM32U585)  Smart Goggles 통합 펌웨어
- * MPU-6050 + GPS + OLED 화살표 + 좌/우 진동모터, 실내 책상 디버깅용 가상 GPS(Mock) 포함
+ * MPU-6050/MPU-9250 + GPS + OLED 화살표 + 좌/우 진동모터, 실내 책상 디버깅용 가상 GPS(Mock) 포함
  * 코드 컨벤션: snake_case, 절차지향 (클래스 없이 함수 + 전역 상태)
  * 필요한 라이브러리: Arduino_RouterBridge, Wire, SPI 뿐 (모두 기본 포함, OLED·GPS 라이브러리 설치 불필요)
  *
  * ── 동작 (0.1초마다) ─────────────────────────────────
- *   ① MPU-6050 읽기 → 자이로를 적분해 지금 바라보는 방향(heading) 추정
+ *   ① IMU 읽기 → 자이로를 적분해 지금 바라보는 방향(heading) 추정
  *   ② GPS 위치(실제 또는 가상) → 목적지까지 거리와 방위각(bearing) 계산
  *   ③ angle error = bearing − heading (+면 오른쪽, −면 왼쪽으로 돌아야 함) 으로 방향 이탈 판단
  *   ④ OLED: 목적지 쪽을 가리키는 화살표 + 거리 / 진동모터: 돌아야 하는 쪽이 울림
  *
  * ── 배선 (결선도 rev 3.0, UNO Q 핀은 3.3V 로직) ──────
- *   MPU-6050 : VCC→3.3V  GND→GND  SDA→헤더 SDA(D20)  SCL→헤더 SCL(D21)  AD0→GND (주소 0x68, A4/A5 아님)
+ *   MPU-6050/9250 : VCC→3.3V  GND→GND  SDA→헤더 SDA(D20)  SCL→헤더 SCL(D21)  AD0→GND (주소 0x68, AD0=HIGH면 0x69, A4/A5 아님)
  *   OLED     : Waveshare 1.51인치 투명 OLED (SSD1309), 4선 SPI (출고 기본값)  VCC→3.3V  GND→GND
  *              DIN→D11  CLK→D13  CS→D10  DC→D7  RES(RST)→D8
  *              ※ 뒷면 0Ω 저항을 옮겨 I2C로 바꾼 모듈이면 OLED_USE_SPI를 0으로 하고 SDA/SCL에 연결
@@ -36,7 +36,8 @@
  *   · 화살표가 정면(GO)인 동안에는 바라보는 방향으로 MOCK_SPEED_MPS 속도로 "걸어감" → 도착 화면까지 확인 가능
  *
  * ── Bridge로 제공하는 함수 (Python: Bridge.call("이름", 인자...)) ──
- *   imu_ready()          → bool   : 최근 0.1초 주기의 MPU-6050 읽기가 성공했으면 true
+ *   imu_ready()          → bool   : 최근 0.1초 주기의 IMU 읽기가 성공했으면 true
+ *   read_imu_info()      → String : 모델, I2C 주소, WHO_AM_I, 초기화 상태
  *   read_imu()           → String : "ax,ay,az,gx,gy,gz,temp" (g, °/s, °C) / 실패 시 ""
  *   read_pitch()         → float  : 앞뒤 기울기(°). read_imu 직후에 부르면 같은 샘플의 값 / 실패 시 -999
  *   read_gps()           → String : "lat,lon" (소수 6자리, 가상 GPS일 때는 가상 위치) / 위치 없으면 ""
@@ -51,16 +52,22 @@
  *     (Bridge 함수는 loop()와 다른 스레드에서 loop() 도중에 실행될 수 있어서, 센서·길안내 변수를 직접 건드리지 않게 함)
  *
  * ── 알려진 한계 ──────────────────────────────────────
- *   · MPU-6050에는 나침반이 없음 → 실제 GPS 모드에서는 걷기 시작해 GPS 진행 방향이 잡혀야 화살표가 나옴
- *     (그 전에는 "WALK" 표시. set_heading으로 직접 지정할 수도 있음)
+ *   · MPU-9250은 AK8963의 기울기 보정 방위각을 사용한다. 진북을 쓰려면 방위각 보정과 자기 편각이 필요하다.
+ *   · 진북 보정이 없으면 GPS 진행 방향 또는 set_heading으로 길안내 방향을 초기화한다.
  *   · 부팅 직후 약 2초는 가만히 둬야 함 (자이로 영점 측정, 화면에 "HOLD STILL")
  *   · pitch는 가속도만으로 계산 → 걷거나 고개를 빨리 움직이면 값이 튐
- *   · temp는 정품 MPU-6050 공식 → 호환 칩(칩 ID 0x72 등)은 실제 온도와 다를 수 있어 참고용
+ *   · temp는 감지된 MPU-6050/MPU-9250 모델의 공식 사용. 미확인 호환 칩은 MPU-6050 공식 적용
  */
 
 #include <Arduino_RouterBridge.h>
 #include <Wire.h>
 #include <SPI.h>
+#include "compass_math.h"
+#if __has_include("imu_calibration.h")
+#include "imu_calibration.h"
+#else
+constexpr float BOARD_ACCEL_OFFSET_G[] = {0.0f, 0.0f, 0.0f};
+#endif
 
 // ═════════ 1. 설정: 하드웨어에 맞게 여기만 고치면 됨 ═════════
 
@@ -82,7 +89,7 @@
 #define MOTOR_RIGHT_PIN     6
 #define MOTOR_ACTIVE_LOW    0           // 드라이버 모듈이 LOW에서 모터를 켜는 방식이면 1
 
-// I2C 버스 (MPU-6050): 헤더 SDA/SCL → Wire | Qwiic 커넥터 → Wire1 | A4/A5 → Wire2
+// IMU I2C 버스: 헤더 SDA/SCL → Wire | Qwiic 커넥터 → Wire1 | A4/A5 → Wire2
 #define IMU_WIRE            Wire
 #define I2C_CLOCK_HZ        0           // 0: 코어 기본 속도 그대로 / 400000: 선이 짧을 때 고속
 
@@ -94,12 +101,20 @@
 #define OLED_CS_PIN         10          // CS: 칩 선택
 #define OLED_SPI_HZ         4000000     // SPI 속도 [Hz] (SSD1306 최대 약 10MHz, 화면이 깨지면 1000000으로 낮춤)
 // I2C일 때
-#define OLED_WIRE           Wire        // MPU-6050과 같은 SDA/SCL
+#define OLED_WIRE           Wire        // IMU와 같은 SDA/SCL
 #define OLED_ADDR           0x3C        // 대부분 0x3C, 일부 모듈은 0x3D
 // 공통
 #define OLED_CHIP           1309        // 1309: SSD1309 (Waveshare 1.51인치 투명 OLED) / 1306: SSD1306 (0.96인치) / 1106: SH1106 (1.3인치)
 #define OLED_FLIP_H         0           // 1: 좌우 반전 (반사판·거울로 볼 때)
 #define OLED_FLIP_V         0           // 1: 상하 반전
+
+#if OLED_USE_SPI && OLED_CHIP == 1309
+#define OLED_MOSI_PIN       11
+#define OLED_SCK_PIN        13
+unsigned long oled_test_started_ms = 0;
+bool oled_test_active = false;
+bool oled_test_lit = false;
+#endif
 
 // GPS UART (GPS의 TX → D0)
 #define GPS_BAUD            9600
@@ -170,7 +185,7 @@ struct gps_fix {
 
 // loop()가 0.1초마다 Bridge 함수용으로 통째로 복사해 두는 값 묶음 ("게시판")
 struct nav_snapshot {
-  imu_sample imu;                        // 최신 MPU-6050 샘플
+  imu_sample imu;                        // 최신 IMU 샘플
   bool fix_valid;                        // GPS 위치가 있는지
   double lat, lon;
   uint8_t sats;
@@ -191,7 +206,7 @@ struct bridge_request {
 };
 
 // 길안내 상태
-const uint8_t NAV_IMU_ERROR   = 0;       // MPU-6050을 읽지 못함
+const uint8_t NAV_IMU_ERROR   = 0;       // IMU를 읽지 못함
 const uint8_t NAV_CALIBRATING = 1;       // 자이로 영점 측정 중 (가만히 두기)
 const uint8_t NAV_NO_FIX      = 2;       // GPS 위치 없음
 const uint8_t NAV_NO_HEADING  = 3;       // 위치는 있지만 바라보는 방향을 아직 모름
@@ -207,23 +222,41 @@ const uint8_t MOTOR_ALTERNATE = 3;       // 왼쪽·오른쪽 번갈아
 const uint8_t MOTOR_BOTH      = 4;       // 양쪽 동시에
 
 // ═════════ 4. 상수 ═════════
-// MPU-6050
-const uint8_t MPU6050_ADDR            = 0x68;     // I2C 주소 (AD0 = HIGH면 0x69). WHO_AM_I 칩 ID(0x68, 호환 칩 0x72 등)와는 다른 값
-const uint8_t MPU6050_REG_CONFIG      = 0x1A;
-const uint8_t MPU6050_REG_GYRO_CFG    = 0x1B;
-const uint8_t MPU6050_REG_ACCEL_CFG   = 0x1C;
-const uint8_t MPU6050_REG_ACCEL_XOUT  = 0x3B;     // 여기부터 14바이트: 가속도 XYZ(6) + 온도(2) + 자이로 XYZ(6)
-const uint8_t MPU6050_REG_PWR_MGMT_1  = 0x6B;
-const uint8_t MPU6050_REG_WHO_AM_I    = 0x75;     // 칩 ID가 들어 있는 레지스터 (I2C 주소 아님)
-const uint8_t MPU6050_SLEEP_BIT       = 0x40;     // PWR_MGMT_1의 SLEEP 비트 (전원이 새로 들어오면 1로 시작)
-const float MPU6050_ACCEL_LSB_PER_G   = 16384.0f; // ±2 g
-const float MPU6050_GYRO_LSB_PER_DPS  = 65.5f;    // ±500 °/s (고개를 빨리 돌려도 포화되지 않게)
+// IMU
+const uint8_t IMU_ADDR_LOW          = 0x68;     // AD0가 LOW일 때의 I2C 주소
+const uint8_t IMU_ADDR_HIGH         = 0x69;     // AD0가 HIGH일 때의 I2C 주소
+const uint8_t IMU_WHO_MPU6050       = 0x68;
+const uint8_t IMU_WHO_MPU9250       = 0x71;
+const uint8_t IMU_REG_CONFIG      = 0x1A;
+const uint8_t IMU_REG_GYRO_CFG    = 0x1B;
+const uint8_t IMU_REG_ACCEL_CFG   = 0x1C;
+const uint8_t IMU_REG_ACCEL_CFG2    = 0x1D;     // MPU-9250의 가속도 저역통과 필터
+const uint8_t IMU_REG_ACCEL_XOUT  = 0x3B;     // 여기부터 14바이트: 가속도 XYZ(6) + 온도(2) + 자이로 XYZ(6)
+const uint8_t IMU_REG_INT_PIN_CFG = 0x37;
+const uint8_t IMU_REG_USER_CTRL   = 0x6A;
+const uint8_t IMU_REG_PWR_MGMT_1  = 0x6B;
+const uint8_t IMU_REG_WHO_AM_I    = 0x75;     // 칩 ID가 들어 있는 레지스터 (I2C 주소 아님)
+const uint8_t IMU_SLEEP_BIT       = 0x40;     // PWR_MGMT_1의 SLEEP 비트 (전원이 새로 들어오면 1로 시작)
+const uint8_t MPU9250_ACCEL_FS    = 0x08;    // ±4 g: 센서 오프셋과 중력이 더해져도 포화되지 않도록 여유 확보
+const float MPU9250_ACCEL_LSB_PER_G = 8192.0f;
+const float IMU_ACCEL_LSB_PER_G   = 16384.0f; // MPU-6050과 호환 센서의 ±2 g 설정
+const float IMU_GYRO_LSB_PER_DPS  = 65.5f;    // ±500 °/s (고개를 빨리 돌려도 포화되지 않게)
 const float ERR_VALUE             = -999.0f;  // read_pitch 실패 시 반환값
 const unsigned long IMU_WARMUP_MS    = 200;   // 센서를 깨운 뒤 값이 안정될 때까지 건너뛰는 시간
 const unsigned long IMU_RETRY_MS     = 1000;  // 응답이 없을 때 다시 설정을 시도하는 간격
 const unsigned long SAMPLE_STALE_MS  = 350;   // 이보다 오래된 샘플은 Bridge로 내보내지 않음
 const unsigned long PITCH_LATCH_MS   = 200;   // read_imu 뒤 이 시간 안의 read_pitch는 같은 샘플의 값을 돌려줌
-const unsigned long HEADING_LOST_MS  = 2000;  // MPU-6050이 이보다 오래 끊기면 heading을 버림 (그동안 돈 양을 모름)
+const unsigned long HEADING_LOST_MS  = 2000;  // IMU가 이보다 오래 끊기면 heading을 버림 (그동안 돈 양을 모름)
+
+const uint8_t AK8963_ADDRESS = 0x0C;
+const uint8_t AK8963_WIA = 0x00;
+const uint8_t AK8963_ST1 = 0x02;
+const uint8_t AK8963_CNTL1 = 0x0A;
+const uint8_t AK8963_ASAX = 0x10;
+const unsigned long MAG_FIELD_FRESH_MS = 400;
+const unsigned long MAG_MOTOR_SETTLE_MS = 100;
+const unsigned long MAG_CALIBRATION_TIMEOUT_MS = 45000;
+const float MAG_DECLINATION_UNKNOWN = 361.0f;
 
 // 자이로 영점(바이어스) 측정: 가만히 있는 구간의 평균을 영점으로 삼음
 const uint8_t STILL_TICKS             = 20;     // 연속 2초 (0.1초 × 20)
@@ -283,13 +316,32 @@ const uint8_t FONT_5X7[] = {
 };
 
 // ═════════ 5. 전역 상태 ═════════
-// MPU-6050
+// IMU
+uint8_t imu_addr = IMU_ADDR_LOW;
+uint8_t imu_who = 0;
 bool imu_ok = false;                     // 센서 설정이 끝났는지
 bool sleep_check = true;                 // 슬립 비트로 전원 끊김을 감지할지 (깨운 뒤 0으로 읽히는 칩에서만 켬)
 unsigned long imu_wake_ms = 0;           // 마지막으로 센서를 깨운 시각
 unsigned long imu_retry_ms = 0;          // 마지막으로 다시 설정을 시도한 시각
 unsigned long imu_last_good_ms = 0;      // 마지막으로 읽기에 성공한 시각
 imu_sample imu_latest;                   // 0.1초마다 읽어 두는 최신 샘플 (loop 전용)
+
+bool mag_initialized = false;
+bool mag_has_sample = false;
+unsigned long mag_retry_ms = 0;
+unsigned long mag_sample_ms = 0;
+float mag_sensitivity[3];
+CompassVector mag_raw;
+CompassVector mag_offset = {0.0f, 0.0f, 0.0f};
+CompassVector mag_scale = {1.0f, 1.0f, 1.0f};
+CompassVector mag_forward = {1.0f, 0.0f, 0.0f};
+float mag_declination = MAG_DECLINATION_UNKNOWN;
+float magnetic_heading_deg = 0.0f;
+bool magnetic_heading_valid = false;
+bool mag_calibrated = false;
+bool mag_calibrating = false;
+unsigned long mag_calibration_started_ms = 0;
+unsigned long motor_last_changed_ms = 0;
 
 // 자이로 영점·방향 추정
 float gyro_bias[3] = { 0.0f, 0.0f, 0.0f };   // 각 축의 영점 오차 [°/s]
@@ -317,6 +369,20 @@ bool gps_auto = (GPS_MODE == 2);          // 자동 모드: GPS 문장이 들어
 char gps_line[100];                      // 받는 중인 NMEA 문장 한 줄
 uint8_t gps_len = 0;
 unsigned long gps_sentence_count = 0;    // 체크섬이 맞은 문장 수 (배선 확인용)
+unsigned long gps_rx_bytes = 0;          // UART 수신 바이트 수 (위치 미확정 상태에서도 증가)
+constexpr uint8_t GPS_RX_PIN = 0;
+constexpr unsigned long GPS_PROBE_MS = 5000;
+bool gps_probe_active = false;
+unsigned long gps_probe_start = 0;
+unsigned long gps_probe_bytes = 0;
+unsigned long gps_probe_edges = 0;
+unsigned long gps_probe_high = 0;
+unsigned long gps_probe_low = 0;
+int gps_probe_previous = HIGH;
+unsigned long gps_view_window_ms = 0;
+unsigned long gps_gsv_count = 0;
+uint8_t gps_gsv_view = 0;
+uint8_t gps_gsv_cn0 = 0;
 unsigned long gps_last_rx_ms = 0;        // 마지막으로 올바른 문장을 받은 시각
 unsigned long gps_course_seq = 0;        // 진행 방향이 새로 들어올 때마다 +1
 unsigned long course_seq_used = 0;
@@ -354,7 +420,7 @@ uint8_t oled_shadow[1024];               // OLED에 이미 보낸 화면
 bool oled_page_force[8];                 // true면 비교하지 않고 그 줄 전체를 다시 보냄
 bool oled_ok = false;
 uint8_t oled_next_page = 0;
-#if OLED_USE_SPI
+#if OLED_USE_SPI && OLED_CHIP != 1309
 uint8_t oled_spi_buf[128];               // SPI로 보낼 복사본 (아래 oled_spi_write 설명 참고)
 #endif
 unsigned long oled_retry_ms = 0;
@@ -483,21 +549,43 @@ bool parse_decimal(const char *s, double *out) {                       // "123.4
   return true;
 }
 
-// ═════════ 7. MPU-6050 ═════════
-bool imu_write_reg(uint8_t reg, uint8_t val) {
-  IMU_WIRE.beginTransmission(MPU6050_ADDR);
+// ═════════ 7. IMU ═════════
+bool imu_bus_write(uint8_t address, uint8_t reg, uint8_t val) {
+  IMU_WIRE.beginTransmission(address);
   IMU_WIRE.write(reg);
   IMU_WIRE.write(val);
   return IMU_WIRE.endTransmission() == 0;          // 0 = 센서가 ACK(응답)함
 }
 
-bool imu_read_regs(uint8_t reg, uint8_t *buf, size_t len) {
-  IMU_WIRE.beginTransmission(MPU6050_ADDR);
+bool imu_bus_read(uint8_t address, uint8_t reg, uint8_t *buf, size_t len) {
+  IMU_WIRE.beginTransmission(address);
   IMU_WIRE.write(reg);                             // 읽기 시작할 레지스터 주소
   if (IMU_WIRE.endTransmission(false) != 0) return false;
-  if (IMU_WIRE.requestFrom(MPU6050_ADDR, len) != len) return false;
+  if (IMU_WIRE.requestFrom(address, len) != len) return false;
   for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)IMU_WIRE.read();
   return true;
+}
+
+bool imu_write_reg(uint8_t reg, uint8_t val) {
+  return imu_bus_write(imu_addr, reg, val);
+}
+
+bool imu_read_regs(uint8_t reg, uint8_t *buf, size_t len) {
+  return imu_bus_read(imu_addr, reg, buf, len);
+}
+
+bool imu_detect() {
+  imu_who = 0;
+  const uint8_t addresses[] = {IMU_ADDR_LOW, IMU_ADDR_HIGH};
+  for (uint8_t address : addresses) {
+    imu_addr = address;
+    uint8_t id = 0;
+    if (imu_read_regs(IMU_REG_WHO_AM_I, &id, 1) && id != 0 && id != 0xFF) {
+      imu_who = id;
+      return true;
+    }
+  }
+  return false;
 }
 
 int16_t to_int16(const uint8_t *p) {               // 상위 바이트, 하위 바이트 → 부호 있는 16비트
@@ -506,16 +594,29 @@ int16_t to_int16(const uint8_t *p) {               // 상위 바이트, 하위 �
 
 // 슬립 해제 + 측정 설정 (delay 없음)
 bool imu_config() {
-  bool ok = imu_write_reg(MPU6050_REG_PWR_MGMT_1, 0x01)    // 슬립 해제 + 자이로 PLL 클럭 (응답 없으면 바로 실패)
-         && imu_write_reg(MPU6050_REG_CONFIG, 0x06)        // 디지털 LPF 5Hz: 0.1초 주기로 읽어도 회전량이 빠지지 않게
-         && imu_write_reg(MPU6050_REG_GYRO_CFG, 0x08)      // ±500 °/s → 65.5 LSB/(°/s)
-         && imu_write_reg(MPU6050_REG_ACCEL_CFG, 0x00);    // ±2 g     → 16384 LSB/g
+  mag_initialized = false;
+  mag_has_sample = false;
+  magnetic_heading_valid = false;
+  bool is_mpu9250 = imu_who == IMU_WHO_MPU9250;
+  uint8_t accel_range = is_mpu9250 ? MPU9250_ACCEL_FS : 0;
+  bool ok = imu_write_reg(IMU_REG_PWR_MGMT_1, 0x01)    // 슬립 해제 + 자이로 PLL 클럭 (응답 없으면 바로 실패)
+         && imu_write_reg(IMU_REG_CONFIG, 0x06)        // 디지털 LPF 5Hz: 0.1초 주기로 읽어도 회전량이 빠지지 않게
+         && imu_write_reg(IMU_REG_GYRO_CFG, 0x08)      // ±500 °/s → 65.5 LSB/(°/s)
+         && imu_write_reg(IMU_REG_ACCEL_CFG, accel_range);
   if (!ok) return false;                           // 하나라도 실패하면 다음에 처음부터 다시
+
+  if (is_mpu9250) {
+    // MPU-9250에서는 자이로와 가속도 LPF를 각각 설정한다. A_DLPFCFG=6는 약 5Hz.
+    uint8_t ranges[2];
+    if (!imu_write_reg(IMU_REG_ACCEL_CFG2, 0x06) ||
+        !imu_read_regs(IMU_REG_GYRO_CFG, ranges, sizeof(ranges)) ||
+        (ranges[0] & 0x18) != 0x08 || (ranges[1] & 0x18) != accel_range) return false;
+  }
 
   // 방금 슬립을 풀었으니 슬립 비트는 0으로 읽혀야 정상.
   // 깨운 뒤에도 1로 읽히는 칩(일부 호환 칩)은 이 비트로 전원 끊김을 판단할 수 없으므로 검사를 끔
   uint8_t pwr = 0;
-  if (imu_read_regs(MPU6050_REG_PWR_MGMT_1, &pwr, 1)) sleep_check = !(pwr & MPU6050_SLEEP_BIT);
+  if (imu_read_regs(IMU_REG_PWR_MGMT_1, &pwr, 1)) sleep_check = !(pwr & IMU_SLEEP_BIT);
 
   imu_wake_ms = millis();                          // 안정화 시간 계산 시작
   return true;
@@ -523,29 +624,42 @@ bool imu_config() {
 
 // 부팅 때 한 번만: 리셋 후 설정 (setup()에서만 부르므로 delay가 있어도 됨)
 bool imu_init() {
-  if (!imu_write_reg(MPU6050_REG_PWR_MGMT_1, 0x80)) return false;   // 리셋 (응답 없으면 여기서 바로 실패)
+  if (!imu_detect() || !imu_write_reg(IMU_REG_PWR_MGMT_1, 0x80)) return false;
   delay(100);                                               // 리셋 완료 대기
   return imu_config();
 }
 
 bool fetch_imu_data(imu_sample *out) {
+  bool is_mpu9250 = imu_who == IMU_WHO_MPU9250;
   // 전원이 순간 끊겼다 돌아오면 센서는 슬립 상태(측정값이 멈춤)로 다시 시작함.
   // I2C 응답은 정상이라 읽기가 "성공"해 버리므로, 슬립 비트를 먼저 확인해서 멈춘 값을 걸러냄
   if (sleep_check) {
     uint8_t pwr = 0;
-    if (!imu_read_regs(MPU6050_REG_PWR_MGMT_1, &pwr, 1)) return false;
-    if (pwr & MPU6050_SLEEP_BIT) return false;
+    if (!imu_read_regs(IMU_REG_PWR_MGMT_1, &pwr, 1)) return false;
+    if (pwr & IMU_SLEEP_BIT) return false;
+  }
+  if (is_mpu9250) {
+    // MPU-9250은 리셋 후에도 SLEEP=0일 수 있어 자이로 범위가 초기값으로 돌아갔는지 검사한다.
+    uint8_t range = 0;
+    if (!imu_read_regs(IMU_REG_GYRO_CFG, &range, 1) || (range & 0x18) != 0x08) return false;
   }
 
   uint8_t buf[14];
-  if (!imu_read_regs(MPU6050_REG_ACCEL_XOUT, buf, 14)) return false;   // 14바이트를 한 번에 → 7개 값이 같은 순간의 값
-  out->ax   = to_int16(&buf[0])  / MPU6050_ACCEL_LSB_PER_G;
-  out->ay   = to_int16(&buf[2])  / MPU6050_ACCEL_LSB_PER_G;
-  out->az   = to_int16(&buf[4])  / MPU6050_ACCEL_LSB_PER_G;
-  out->temp = to_int16(&buf[6])  / 340.0f + 36.53f;            // 정품 MPU-6050 공식 (호환 칩은 다를 수 있음)
-  out->gx   = to_int16(&buf[8])  / MPU6050_GYRO_LSB_PER_DPS;
-  out->gy   = to_int16(&buf[10]) / MPU6050_GYRO_LSB_PER_DPS;
-  out->gz   = to_int16(&buf[12]) / MPU6050_GYRO_LSB_PER_DPS;
+  if (!imu_read_regs(IMU_REG_ACCEL_XOUT, buf, 14)) return false;   // 14바이트를 한 번에 → 7개 값이 같은 순간의 값
+  float accel_scale = is_mpu9250 ? MPU9250_ACCEL_LSB_PER_G : IMU_ACCEL_LSB_PER_G;
+  out->ax   = to_int16(&buf[0]) / accel_scale;
+  out->ay   = to_int16(&buf[2]) / accel_scale;
+  out->az   = to_int16(&buf[4]) / accel_scale;
+  if (is_mpu9250) {
+    out->ax -= BOARD_ACCEL_OFFSET_G[0];
+    out->ay -= BOARD_ACCEL_OFFSET_G[1];
+    out->az -= BOARD_ACCEL_OFFSET_G[2];
+  }
+  int16_t raw_temp = to_int16(&buf[6]);
+  out->temp = is_mpu9250 ? raw_temp / 333.87f + 21.0f : raw_temp / 340.0f + 36.53f;
+  out->gx   = to_int16(&buf[8])  / IMU_GYRO_LSB_PER_DPS;
+  out->gy   = to_int16(&buf[10]) / IMU_GYRO_LSB_PER_DPS;
+  out->gz   = to_int16(&buf[12]) / IMU_GYRO_LSB_PER_DPS;
 
   // 기울기도 같은 샘플로 계산. 모듈을 평평하게 눕히면 0°, X축 방향으로 기울이면 ±로 변함
   // (붙이는 방향에 따라 앞뒤 기울기가 다른 축에 나타날 수 있음)
@@ -559,7 +673,7 @@ void imu_tick(unsigned long now) {
     imu_latest.valid = false;
     if (now - imu_retry_ms >= IMU_RETRY_MS) {      // 1초에 한 번만 다시 설정 시도 (기다리지 않음)
       imu_retry_ms = now;
-      imu_ok = imu_config();
+      imu_ok = imu_detect() && imu_config();
     }
     return;
   }
@@ -577,6 +691,82 @@ void imu_tick(unsigned long now) {
   fresh.ms = now;
   fresh.valid = true;
   imu_latest = fresh;
+}
+
+bool mag_set_mode(uint8_t mode) {
+  if (!imu_bus_write(AK8963_ADDRESS, AK8963_CNTL1, mode)) return false;
+  delayMicroseconds(150);
+  return true;
+}
+
+bool mag_init() {
+  uint8_t id = 0;
+  uint8_t adjustment[3];
+  if (!imu_write_reg(IMU_REG_USER_CTRL, 0) || !imu_write_reg(IMU_REG_INT_PIN_CFG, 0x02) ||
+      !imu_bus_read(AK8963_ADDRESS, AK8963_WIA, &id, 1) || id != 0x48 ||
+      !mag_set_mode(0x00) || !mag_set_mode(0x0F) ||
+      !imu_bus_read(AK8963_ADDRESS, AK8963_ASAX, adjustment, sizeof(adjustment)) ||
+      !mag_set_mode(0x00) || !mag_set_mode(0x16)) return false;
+  for (uint8_t axis = 0; axis < 3; axis++) {
+    mag_sensitivity[axis] = 0.15f * (1.0f + (adjustment[axis] - 128.0f) / 256.0f);
+  }
+  return true;
+}
+
+void mag_tick(unsigned long now) {
+  if (!imu_ok || imu_who != IMU_WHO_MPU9250) return;
+  if (!mag_initialized) {
+    if (now - mag_retry_ms >= IMU_RETRY_MS) {
+      mag_retry_ms = now;
+      mag_initialized = mag_init();
+    }
+    return;
+  }
+  if (motor_left_on || motor_right_on || now - motor_last_changed_ms < MAG_MOTOR_SETTLE_MS) return;
+
+  uint8_t data[8];  // ST1, XYZ low-byte first, and ST2 to release the sample.
+  if (!imu_bus_read(AK8963_ADDRESS, AK8963_ST1, data, sizeof(data))) {
+    mag_initialized = false;
+    mag_has_sample = false;
+    magnetic_heading_valid = false;
+    mag_retry_ms = now;
+    return;
+  }
+  if (!(data[0] & 0x01) || (data[7] & 0x18) != 0x10) return;
+
+  float measured[3];
+  for (uint8_t axis = 0; axis < 3; axis++) {
+    uint8_t low = 1 + 2 * axis;
+    measured[axis] = (int16_t)((uint16_t)data[low + 1] << 8 | data[low]) * mag_sensitivity[axis];
+  }
+  mag_raw = {measured[1], measured[0], -measured[2]};  // AK8963 axes to MPU-9250 accel/gyro axes.
+  mag_sample_ms = now;
+  mag_has_sample = true;
+  if (!imu_latest.valid) {
+    magnetic_heading_valid = false;
+    return;
+  }
+  CompassVector field = {(mag_raw.x - mag_offset.x) * mag_scale.x,
+                         (mag_raw.y - mag_offset.y) * mag_scale.y,
+                         (mag_raw.z - mag_offset.z) * mag_scale.z};
+  magnetic_heading_valid = compass_heading(field, {imu_latest.ax, imu_latest.ay, imu_latest.az},
+                                           mag_forward, magnetic_heading_deg);
+}
+
+bool mag_heading_fresh(unsigned long now) {
+  return imu_latest.valid && magnetic_heading_valid && mag_has_sample && now - mag_sample_ms <= MAG_FIELD_FRESH_MS;
+}
+
+bool mag_true_heading_ready(unsigned long now) {
+  return mag_heading_fresh(now) && mag_calibrated && !mag_calibrating &&
+         mag_declination != MAG_DECLINATION_UNKNOWN;
+}
+
+void heading_fuse_compass(unsigned long now) {
+  if (gps_use_mock || !mag_true_heading_ready(now) || mag_sample_ms != now) return;
+  float reference = wrap_360(magnetic_heading_deg + mag_declination);
+  heading_deg = heading_ok ? wrap_360(heading_deg + 0.15f * wrap_180(reference - heading_deg)) : reference;
+  heading_ok = true;
 }
 
 // ═════════ 8. 방향(heading) 추정 ═════════
@@ -787,14 +977,35 @@ void gps_handle_gga(char **f, uint8_t count, unsigned long now) {
   gps_set_position(lat, lon, now);
 }
 
+// GSV: GPS 위치를 못 잡아도 수신기가 보고하는 위성과 수신 강도는 확인할 수 있다.
+void gps_handle_gsv(char **fields, uint8_t count, unsigned long now) {
+  if (count < 4) return;
+  if (gps_gsv_count == 0 || now - gps_view_window_ms >= 5000) {
+    gps_view_window_ms = now;
+    gps_gsv_view = 0;
+    gps_gsv_cn0 = 0;
+  }
+  gps_gsv_count++;
+  double number;
+  if (parse_decimal(fields[3], &number) && number >= 0 && number <= 99) {
+    gps_gsv_view = max(gps_gsv_view, (uint8_t)number);
+  }
+  for (uint8_t i = 7; i < count; i += 4) {
+    if (parse_decimal(fields[i], &number) && number > 0 && number <= 99) {
+      gps_gsv_cn0 = max(gps_gsv_cn0, (uint8_t)number);
+    }
+  }
+}
+
 void gps_parse_line(char *line, unsigned long now) {
   if (!nmea_checksum_ok(line)) return;             // 깨진 문장은 버림
   gps_sentence_count++;
   gps_last_rx_ms = now;
-  char *fields[16];
-  uint8_t count = nmea_split(line, fields, 16);
+  char *fields[21];
+  uint8_t count = nmea_split(line, fields, 21);
   if (nmea_is_type(fields[0], 'R', 'M', 'C')) gps_handle_rmc(fields, count, now);
   else if (nmea_is_type(fields[0], 'G', 'G', 'A')) gps_handle_gga(fields, count, now);
+  else if (nmea_is_type(fields[0], 'G', 'S', 'V')) gps_handle_gsv(fields, count, now);
 }
 
 // loop()가 돌 때마다: 도착해 있는 글자만 처리 (기다리지 않음)
@@ -802,6 +1013,7 @@ void gps_poll(unsigned long now) {
   uint8_t budget = 96;                             // 한 바퀴에 처리할 최대 글자 수
   while (budget-- > 0 && GPS_SERIAL.available() > 0) {
     char c = (char)GPS_SERIAL.read();
+    gps_rx_bytes++;
     if (c == '$') {                                // 새 문장 시작
       gps_len = 0;
       gps_line[gps_len++] = c;
@@ -854,7 +1066,7 @@ void gps_tick(unsigned long now) {
 
 // 걷는 중이면 GPS 진행 방향으로 heading을 시작·보정 (실제 GPS일 때만)
 void heading_fuse_course() {
-  if (gps_use_mock) return;
+  if (gps_use_mock || mag_true_heading_ready(millis())) return;
   if (gps_course_seq == course_seq_used) return;   // 새 진행 방향이 들어왔을 때만
   course_seq_used = gps_course_seq;
   if (!gps_real.valid || !gps_real.course_valid || gps_real.speed_mps < COURSE_MIN_SPEED_MPS) {
@@ -873,6 +1085,7 @@ void heading_fuse_course() {
 
 // ═════════ 10. 진동모터 ═════════
 void motor_write(bool left_on, bool right_on) {
+  if (left_on != motor_left_on || right_on != motor_right_on) motor_last_changed_ms = millis();
   if (left_on != motor_left_on) {
     digitalWrite(MOTOR_LEFT_PIN, (left_on != (MOTOR_ACTIVE_LOW != 0)) ? HIGH : LOW);
     motor_left_on = left_on;
@@ -895,6 +1108,13 @@ void motor_set_pattern(uint8_t mode, unsigned long on_ms, unsigned long period_m
 
 // loop()가 돌 때마다: 지금 시각에 맞춰 핀을 켜고 끔 (기다리지 않음)
 void motor_update(unsigned long now) {
+  if (mag_calibrating) {
+    if (now - mag_calibration_started_ms < MAG_CALIBRATION_TIMEOUT_MS) {
+      motor_write(false, false);
+      return;
+    }
+    mag_calibrating = false;
+  }
   bool left = false, right = false;
   if (motor_mode != MOTOR_OFF && motor_period_ms > 0) {
     unsigned long elapsed = now - motor_start_ms;
@@ -1033,30 +1253,56 @@ void nav_tick(unsigned long now) {
 // ── 전송: 이 부분만 SPI / I2C에 따라 다름. 나머지(그리기·화면 갱신)는 공통 ──
 #if OLED_USE_SPI
 // DC 핀으로 명령(LOW)/데이터(HIGH)를 구분해서 보냄.
-// UNO Q의 SPI.transfer(버퍼, 길이)는 보낸 버퍼를 받은 값으로 덮어쓰므로 화면 버퍼를 직접 넘기지 않고 복사본을 보냄
 void oled_spi_write(bool is_data, const uint8_t *bytes, uint8_t count) {
-  memcpy(oled_spi_buf, bytes, count);
   digitalWrite(OLED_DC_PIN, is_data ? HIGH : LOW);
+#if OLED_CHIP == 1309
+  // Waveshare 투명 OLED 예제의 SPI 모드 3. GPIO로 전송해 UNO Q의 SPI 핀 멀티플렉싱을 우회한다.
+  digitalWrite(OLED_CS_PIN, LOW);
+  for (uint8_t i = 0; i < count; i++) {
+    for (uint8_t bit = 0x80; bit != 0; bit >>= 1) {
+      digitalWrite(OLED_SCK_PIN, LOW);
+      digitalWrite(OLED_MOSI_PIN, (bytes[i] & bit) ? HIGH : LOW);
+      delayMicroseconds(1);
+      digitalWrite(OLED_SCK_PIN, HIGH);
+      delayMicroseconds(1);
+    }
+  }
+  digitalWrite(OLED_CS_PIN, HIGH);
+#else
+  // UNO Q의 SPI.transfer는 송신 버퍼에 수신값을 덮어쓰므로 복사본을 사용한다.
+  memcpy(oled_spi_buf, bytes, count);
   SPI.beginTransaction(SPISettings(OLED_SPI_HZ, MSBFIRST, SPI_MODE0));
   digitalWrite(OLED_CS_PIN, LOW);
   SPI.transfer(oled_spi_buf, count);
   digitalWrite(OLED_CS_PIN, HIGH);
   SPI.endTransaction();
+#endif
 }
 
 // setup()에서만: 핀 설정 + 하드웨어 리셋 (delay가 있어도 됨)
 void oled_hw_setup() {
+#if OLED_CHIP != 1309
   SPI.begin();
+#endif
   pinMode(OLED_CS_PIN, OUTPUT);                    // SPI.begin() 뒤에 설정해야 CS를 직접 제어할 수 있음
   digitalWrite(OLED_CS_PIN, HIGH);
   pinMode(OLED_DC_PIN, OUTPUT);
   pinMode(OLED_RST_PIN, OUTPUT);
+#if OLED_CHIP == 1309
+  pinMode(OLED_MOSI_PIN, OUTPUT);
+  pinMode(OLED_SCK_PIN, OUTPUT);
+  digitalWrite(OLED_MOSI_PIN, LOW);
+  digitalWrite(OLED_SCK_PIN, HIGH);
+  const unsigned long reset_delay_ms = 100;
+#else
+  const unsigned long reset_delay_ms = 10;
+#endif
   digitalWrite(OLED_RST_PIN, HIGH);
-  delay(1);
+  delay(reset_delay_ms);
   digitalWrite(OLED_RST_PIN, LOW);                 // RES를 잠깐 LOW로 → 칩 초기화
-  delay(10);
+  delay(reset_delay_ms);
   digitalWrite(OLED_RST_PIN, HIGH);
-  delay(10);
+  delay(reset_delay_ms);
 }
 #else
 void oled_hw_setup() {}                            // I2C는 Wire.begin()만 하면 됨 (setup의 ②)
@@ -1074,6 +1320,70 @@ bool oled_command_list(const uint8_t *commands, uint8_t count) {
   return OLED_WIRE.endTransmission() == 0;         // 0 = OLED가 ACK(응답)함
 #endif
 }
+
+#if OLED_USE_SPI && OLED_CHIP == 1309
+// DIN/CLK also carry SDA/SCL on this module when the PCB is set to I2C.
+// Release high levels so a slave can safely pull the data line low for ACK.
+void oled_probe_line(uint8_t pin, bool release) {
+  pinMode(pin, release ? INPUT_PULLUP : OUTPUT);
+  delayMicroseconds(10);
+}
+
+bool oled_probe_address(uint8_t address) {
+  oled_probe_line(OLED_MOSI_PIN, false);  // START
+  oled_probe_line(OLED_SCK_PIN, false);
+  uint8_t write_address = address << 1;
+  for (uint8_t bit = 0x80; bit != 0; bit >>= 1) {
+    oled_probe_line(OLED_MOSI_PIN, (write_address & bit) != 0);
+    oled_probe_line(OLED_SCK_PIN, true);
+    oled_probe_line(OLED_SCK_PIN, false);
+  }
+  oled_probe_line(OLED_MOSI_PIN, true);
+  oled_probe_line(OLED_SCK_PIN, true);
+  bool ack = digitalRead(OLED_SCK_PIN) == HIGH && digitalRead(OLED_MOSI_PIN) == LOW;
+  oled_probe_line(OLED_SCK_PIN, false);
+  oled_probe_line(OLED_MOSI_PIN, false);
+  oled_probe_line(OLED_SCK_PIN, true);
+  oled_probe_line(OLED_MOSI_PIN, true);   // STOP
+  return ack;
+}
+
+String oled_probe_i2c() {
+  digitalWrite(OLED_DC_PIN, LOW);
+  digitalWrite(OLED_CS_PIN, LOW);
+  oled_probe_line(OLED_MOSI_PIN, true);
+  oled_probe_line(OLED_SCK_PIN, true);
+  const char *result = "I2C lines held low";
+  if (digitalRead(OLED_MOSI_PIN) == HIGH && digitalRead(OLED_SCK_PIN) == HIGH) {
+    if (oled_probe_address(0x3C)) result = "I2C ACK at 0x3C";
+    else if (oled_probe_address(0x3D)) result = "I2C ACK at 0x3D";
+    else result = "No I2C ACK at 0x3C or 0x3D";
+  }
+  digitalWrite(OLED_CS_PIN, HIGH);
+  pinMode(OLED_MOSI_PIN, OUTPUT);
+  pinMode(OLED_SCK_PIN, OUTPUT);
+  digitalWrite(OLED_SCK_PIN, HIGH);
+  return result;
+}
+
+bool oled_test_start() {
+  oled_test_started_ms = millis();
+  oled_test_active = true;
+  return true;
+}
+
+void oled_test_tick(unsigned long now) {
+  if (!oled_test_active) return;
+  unsigned long elapsed = now - oled_test_started_ms;
+  bool light = elapsed < 90000 && elapsed % 3000 < 700;
+  if (light != oled_test_lit) {
+    const uint8_t commands[] = {0xAF, (uint8_t)(light ? 0xA5 : 0xA4)};
+    oled_command_list(commands, sizeof(commands));
+    oled_test_lit = light;
+  }
+  if (elapsed >= 90000) oled_test_active = false;
+}
+#endif
 
 // 화면 데이터를 보냄 (count ≤ OLED_CHUNK). 성공하면 true
 bool oled_data(const uint8_t *bytes, uint8_t count) {
@@ -1094,7 +1404,7 @@ bool oled_send_config(bool display_off_first) {
     0xAE,                                          // 화면 끄기 (부팅 때만 보냄)
 #if OLED_CHIP == 1309
     0xFD, 0x12,                                    // 명령 잠금 해제 (SSD1309, 혹시 잠겨 있어도 아래 명령이 먹도록)
-    0xD5, 0xA0,                                    // 표시 클럭 (SSD1309 권장값)
+    0xD5, 0x80,                                    // 표시 클럭 (Waveshare 1.51인치 예제)
 #else
     0xD5, 0x80,                                    // 표시 클럭
 #endif
@@ -1116,9 +1426,9 @@ bool oled_send_config(bool display_off_first) {
     (uint8_t)(OLED_FLIP_V ? 0xC0 : 0xC8),          // 상하 방향
     0xDA, 0x12,                                    // 패널 배선 방식 (128x64)
 #if OLED_CHIP == 1309
-    0x81, 0x6F,                                    // 밝기       ─┐
-    0xD9, 0xD3,                                    // 프리차지    │ U8g2 라이브러리의 SSD1309 128x64 값
-    0xDB, 0x20,                                    // VCOMH      ─┘
+    0x81, 0x6F,                                    // 밝기
+    0xD9, 0x22,                                    // 프리차지 (Waveshare 1.51인치 예제)
+    0xDB, 0x40,                                    // VCOMH (Waveshare 1.51인치 예제)
 #else
     0x81, 0xCF,                                    // 밝기
     0xD9, 0xF1,                                    // 프리차지
@@ -1129,6 +1439,13 @@ bool oled_send_config(bool display_off_first) {
     0xAF                                           // 화면 켜기
   };
   uint8_t skip = display_off_first ? 0 : 1;
+#if OLED_CHIP == 1309
+  if (display_off_first) {
+    if (!oled_command_list(config, sizeof(config) - 1)) return false;
+    delay(200);                                    // Waveshare 예제의 설정 완료 후 화면 켜기 대기
+    return oled_command_list(&config[sizeof(config) - 1], 1);
+  }
+#endif
   return oled_command_list(config + skip, (uint8_t)(sizeof(config) - skip));
 }
 
@@ -1323,7 +1640,7 @@ void draw_frame(unsigned long now) {
 
   if (nav_state == NAV_IMU_ERROR) {
     oled_text_center(64, 12, "IMU ERROR", 2);
-    oled_text_center(64, 38, "CHECK MPU-6050 WIRING", 1);
+    oled_text_center(64, 38, "CHECK IMU WIRING", 1);
   } else if (nav_state == NAV_CALIBRATING) {
     oled_text_center(64, 12, "HOLD STILL", 2);
     oled_text_center(64, 38, "GYRO CALIBRATION", 1);
@@ -1332,7 +1649,15 @@ void draw_frame(unsigned long now) {
     if (gps_sentence_count > 0 && now - gps_last_rx_ms < GPS_TIMEOUT_MS) {
       p = put_str(text, "NMEA OK  SAT ");          // 문장은 들어오는데 위치를 아직 못 잡음 (실내에서는 정상)
       put_uint(p, gps_real.sats);
-      oled_text_center(64, 38, text, 1);
+      oled_text_center(64, 33, text, 1);
+      if (mag_heading_fresh(now)) {
+        bool true_north = mag_true_heading_ready(now);
+        p = put_str(text, true_north ? "TRUE " : "MAG ");
+        float degrees = true_north ? wrap_360(magnetic_heading_deg + mag_declination) : magnetic_heading_deg;
+        p = put_uint_padded(p, (unsigned long)round_to_int(degrees) % 360, 3);
+        if (!mag_calibrated) put_str(p, "?");
+        oled_text_center(64, 43, text, 1);
+      }
     } else {
       oled_text_center(64, 34, "NO DATA FROM GPS", 1);   // 문장이 안 들어옴 → 배선·속도 확인
       oled_text_center(64, 44, "CHECK GPS TX - D0", 1);
@@ -1487,6 +1812,71 @@ bool imu_ready() {
   return sample_fresh(&s.imu);
 }
 
+String read_imu_info() {
+  if (imu_who == 0) return "No IMU response at I2C 0x68/0x69";
+  char text[80];
+  const char *model = "Unknown MPU-compatible IMU";
+  if (imu_who == IMU_WHO_MPU9250) model = "MPU-9250";
+  else if (imu_who == IMU_WHO_MPU6050) model = "MPU-6050";
+  char *p = put_str(text, model);
+  p = put_str(p, " I2C=");
+  p = put_hex8(p, imu_addr);
+  p = put_str(p, " WHO_AM_I=");
+  p = put_hex8(p, imu_who);
+  put_str(p, imu_ok ? " configured" : " not configured");
+  return text;
+}
+
+String read_mag() {
+  if (!mag_has_sample || millis() - mag_sample_ms > MAG_FIELD_FRESH_MS) return "";
+  char text[64];
+  char *p = put_uint(text, mag_sample_ms); *p++ = ',';
+  p = put_fixed(p, mag_raw.x, 2); *p++ = ',';
+  p = put_fixed(p, mag_raw.y, 2); *p++ = ',';
+  put_fixed(p, mag_raw.z, 2);
+  return text;
+}
+
+String read_compass() {
+  char text[40];
+  char *p = text;
+  unsigned long now = millis();
+  if (mag_heading_fresh(now)) p = put_angle(p, magnetic_heading_deg);
+  *p++ = ',';
+  if (mag_true_heading_ready(now)) p = put_angle(p, wrap_360(magnetic_heading_deg + mag_declination));
+  *p++ = ',';
+  put_uint(p, mag_calibrated ? 1 : 0);
+  return text;
+}
+
+bool set_mag_calibrating(bool enabled) {
+  if (enabled && !mag_initialized) return false;
+  mag_calibrating = enabled;
+  mag_calibration_started_ms = millis();
+  return true;
+}
+
+bool set_mag_calibration(float bx, float by, float bz, float sx, float sy, float sz,
+                         float declination, int forward_axis) {
+  const float offsets[] = {bx, by, bz};
+  const float scales[] = {sx, sy, sz};
+  for (uint8_t axis = 0; axis < 3; axis++) {
+    if (!isfinite(offsets[axis]) || fabsf(offsets[axis]) > 4000.0f ||
+        !isfinite(scales[axis]) || scales[axis] < 0.25f || scales[axis] > 4.0f) return false;
+  }
+  if ((!isfinite(declination) || fabsf(declination) > 180.0f) && declination != MAG_DECLINATION_UNKNOWN) return false;
+  if (forward_axis == 0 || forward_axis < -3 || forward_axis > 3) return false;
+  float forward[3] = {};
+  forward[abs(forward_axis) - 1] = forward_axis < 0 ? -1.0f : 1.0f;
+  mag_forward = {forward[0], forward[1], forward[2]};
+  mag_offset = {bx, by, bz};
+  mag_scale = {sx, sy, sz};
+  mag_declination = declination;
+  mag_calibrated = true;
+  magnetic_heading_valid = false;
+  return true;
+}
+
 String read_imu() {
   nav_snapshot s;
   snapshot_read(&s);
@@ -1533,6 +1923,42 @@ String read_gps() {
   p = put_fixed(p, s.lat, 6);   *p++ = ',';
   p = put_fixed(p, s.lon, 6);
   return String(text);
+}
+
+bool start_gps_rx_probe() {
+  gps_probe_start = millis();
+  gps_probe_bytes = gps_rx_bytes;
+  gps_probe_edges = 0;
+  gps_probe_high = 0;
+  gps_probe_low = 0;
+  gps_probe_previous = digitalRead(GPS_RX_PIN);
+  gps_probe_active = true;
+  return true;
+}
+
+void gps_rx_probe_tick(unsigned long now) {
+  if (!gps_probe_active) return;
+  if (now - gps_probe_start >= GPS_PROBE_MS) {
+    gps_probe_bytes = gps_rx_bytes - gps_probe_bytes;
+    gps_probe_active = false;
+    return;
+  }
+  // Read the input level through the GPIO register without changing the UART pin mux.
+  int level = digitalRead(GPS_RX_PIN);
+  if (level != gps_probe_previous) gps_probe_edges++;
+  if (level == HIGH) gps_probe_high++;
+  else gps_probe_low++;
+  gps_probe_previous = level;
+}
+
+String read_gps_rx_probe() {
+  if (gps_probe_active) return "running";
+  char text[80];
+  char *p = put_uint(text, gps_probe_high); *p++ = ',';
+  p = put_uint(p, gps_probe_low); *p++ = ',';
+  p = put_uint(p, gps_probe_edges); *p++ = ',';
+  put_uint(p, gps_probe_bytes);
+  return text;
 }
 
 // "ms,state,turn,error,heading,bearing,dist,lat,lon,sats,mock,cal" (모르는 값은 빈칸)
@@ -1618,11 +2044,20 @@ void print_status(unsigned long now) {
   p = put_uint(p, gps_real.sats);
   p = put_str(p, " nmea=");
   p = put_uint(p, gps_sentence_count);
+  p = put_str(p, " rx=");
+  p = put_uint(p, gps_rx_bytes);
+  p = put_str(p, " gsv=");
+  p = put_uint(p, gps_gsv_count);
+  p = put_str(p, " view=");
+  p = put_uint(p, gps_gsv_view);
+  p = put_str(p, " cn0=");
+  p = put_uint(p, gps_gsv_cn0);
   p = put_str(p, " yaw=");
   p = put_fixed(p, yaw_rate_dps, 1);
   p = put_str(p, " cal=");
   p = put_uint(p, gyro_bias_ok ? 1 : 0);
   p = put_str(p, imu_latest.valid ? " imu=OK" : " imu=FAIL");
+  p = put_str(p, mag_initialized ? " mag=OK" : " mag=OFF");
 #if OLED_USE_SPI
   p = put_str(p, " oled=SPI");
 #else
@@ -1634,7 +2069,7 @@ void print_status(unsigned long now) {
 
 // 0.1초마다 실행되는 한 주기
 void run_tick(unsigned long now) {
-  imu_tick(now);                                   // ① MPU-6050 읽기
+  imu_tick(now);                                   // ① IMU 읽기
   if (imu_latest.valid) {
     imu_last_good_ms = now;
     gyro_bias_update(&imu_latest, now);            // ② 가만히 있으면 자이로 영점 측정
@@ -1647,6 +2082,8 @@ void run_tick(unsigned long now) {
   }
   gps_auto_select(now);                            // ④ 자동 모드: GPS 문장이 들어왔으면 실제 GPS로
   gps_tick(now);                                   //    GPS 유효시간 검사 / 가상 GPS 걷기
+  mag_tick(now);
+  heading_fuse_compass(now);
   heading_fuse_course();                           // ⑤ 걷는 중이면 GPS 진행 방향으로 heading 보정
   nav_tick(now);                                   // ⑥ 거리·방위각 계산, 방향 이탈 판단
   motor_select(now);                               // ⑦ 판단 결과 → 진동 패턴
@@ -1686,7 +2123,7 @@ void setup() {
   Bridge.begin();
   Monitor.begin(115200);
 
-  // ④ MPU-6050 리셋 후 설정 (delay는 여기서만)
+  // ④ IMU 리셋 후 설정 (delay는 여기서만)
   imu_ok = imu_init();
 
   // ⑤ GPS UART 시작, 가상 GPS 준비
@@ -1695,33 +2132,32 @@ void setup() {
 
   // ⑥ 함수 등록: 리눅스에서 이 이름으로 호출함 (함수들은 published / pending 만 쓰므로 어느 스레드에서 실행돼도 안전)
   Bridge.provide_safe("imu_ready",    imu_ready);
+  Bridge.provide_safe("read_imu_info", read_imu_info);
+  Bridge.provide_safe("read_mag", read_mag);
+  Bridge.provide_safe("read_compass", read_compass);
+  Bridge.provide_safe("set_mag_calibrating", set_mag_calibrating);
+  Bridge.provide_safe("set_mag_calibration", set_mag_calibration);
   Bridge.provide_safe("read_imu",     read_imu);
   Bridge.provide_safe("read_pitch",   read_pitch);
   Bridge.provide_safe("read_gps",     read_gps);
+  Bridge.provide_safe("start_gps_rx_probe", start_gps_rx_probe);
+  Bridge.provide_safe("read_gps_rx_probe", read_gps_rx_probe);
   Bridge.provide_safe("read_nav",     read_nav);
   Bridge.provide_safe("set_target",   set_target);
   Bridge.provide_safe("set_heading",  set_heading);
   Bridge.provide_safe("set_gps_mock", set_gps_mock);
+#if OLED_USE_SPI && OLED_CHIP == 1309
+  Bridge.provide_safe("oled_probe_i2c", oled_probe_i2c);
+  Bridge.provide_safe("oled_test_start", oled_test_start);
+#endif
 
   // ⑦ 부팅 결과 출력
+  Monitor.println(read_imu_info());
   char text[160];
-  char *p = text;
-  if (imu_ok) {
-    uint8_t who_am_i = 0;
-    imu_read_regs(MPU6050_REG_WHO_AM_I, &who_am_i, 1);
-    p = put_str(p, "MPU-6050 OK - I2C addr ");
-    p = put_hex8(p, MPU6050_ADDR);
-    p = put_str(p, ", chip ID(WHO_AM_I) ");                // 정품 0x68, 호환 칩은 0x72 등 (코드는 이 값을 검사하지 않음)
-    p = put_hex8(p, who_am_i);
-    p = put_str(p, sleep_check ? ", power-glitch check ON\n" : ", power-glitch check OFF\n");
-  } else {
-    p = put_str(p, "MPU-6050 NOT FOUND - check SDA/SCL header pins (not A4/A5) / AD0\n");
-  }
-  Monitor.print(text);
 #if OLED_USE_SPI
-  p = put_str(text, "OLED: SPI (DC D7, RST D8, CS D10) - no ACK, check the screen");
+  char *p = put_str(text, "OLED: SPI (DC D7, RST D8, CS D10) - no ACK, check the screen");
 #else
-  p = put_str(text, oled_ok ? "OLED: I2C OK" : "OLED: I2C NOT FOUND (check address 0x3C/0x3D)");
+  char *p = put_str(text, oled_ok ? "OLED: I2C OK" : "OLED: I2C NOT FOUND (check address 0x3C/0x3D)");
 #endif
 #if GPS_MODE == 2
   p = put_str(p, ", GPS: AUTO (mock until NMEA arrives on D0)\n");
@@ -1737,6 +2173,7 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
+  gps_rx_probe_tick(now);
   gps_poll(now);                                   // ① GPS 글자 처리 (도착한 것만)
   if (bridge_apply_requests(now)) last_tick_ms = now - TICK_MS;   // ② Bridge 설정 요청 반영 → 바로 한 주기 실행
   if (now - last_tick_ms >= TICK_MS) {             // ③ 0.1초마다: 센서 읽기 → 판단 → 화면 그리기
@@ -1746,6 +2183,9 @@ void loop() {
   }
   motor_update(millis());                          // ④ 진동 박자에 맞춰 핀 켜고 끄기
   oled_flush_step();                               // ⑤ 바뀐 화면을 한 번에 한 줄씩 전송
+#if OLED_USE_SPI && OLED_CHIP == 1309
+  oled_test_tick(millis());
+#endif
   print_status(now);                                // ⑥ 1초마다 상태 한 줄 출력
   // ※ delay()를 넣지 말 것: loop가 한 바퀴 돌 때마다 Bridge 호출이 처리되므로 그만큼 응답이 늦어짐
 }
