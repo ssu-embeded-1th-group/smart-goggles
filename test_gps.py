@@ -160,7 +160,7 @@ class TestMonitorGpsLink(unittest.TestCase):
         self.bridge.set_handler("read_gps_status", boom)
         self.assertIsNone(self.controller.monitor_gps_link(now=0.0))
         record = self.controller.step()                    # 루프 전체는 계속 동작
-        self.assertIn(record["status"], ("ok", "error"))
+        self.assertIn(record["status"], ("ok", "error", "waiting_heading", "waiting_gps"))
 
     def test_non_bridge_source_skips(self):
         controller = SmartGogglesController(gps_source="mock", bridge_instance=self.bridge,

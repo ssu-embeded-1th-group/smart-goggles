@@ -59,7 +59,9 @@
  *                                    state = IMU_ERR | CAL | NO_FIX | NO_HEADING | GUIDE | ARRIVED
  *                                    turn  = 0 직진, ±1 조금, ±2 크게 (−왼쪽 +오른쪽), 3 뒤로 / 모르는 값은 빈칸
  *   set_target(lat, lon) → bool   : 목적지 변경
- *   set_heading(deg)     → bool   : 지금 바라보는 방향을 직접 지정 (0=북, 90=동)
+ *   read_heading()       → float  : 길안내에 쓰는 heading (진북 기준 시계방향, 0 이상 360 미만) / 기준 없음 -999
+ *                                    자이로 적분 + 나침반(보정 시) + GPS 진행 방향을 합친 값. Linux는 이 값만 씀
+ *   set_heading(deg)     → bool   : 지금 바라보는 방향을 직접 지정 (0=북, 90=동, 0 이상 360 미만)
  *   set_gps_mock(on)     → bool   : 가상 GPS 켜기/끄기
  *   ※ 읽는 함수는 0.1초마다 통째로 복사해 둔 값(published)만 돌려줌 → 함수 안에서 I2C 통신·delay 없음
  *   ※ set_ 함수는 요청만 적어 두고(pending) loop()가 다음 바퀴(수 ms 안)에 반영함
@@ -1950,6 +1952,12 @@ float read_pitch() {
   return s.imu.pitch;
 }
 
+float read_heading() {
+  nav_snapshot s;
+  snapshot_read(&s);
+  return s.heading_ok ? s.heading_deg : -999.0f;
+}
+
 String read_gps() {
   nav_snapshot s;
   snapshot_read(&s);
@@ -2065,7 +2073,7 @@ bool set_target(double lat, double lon) {
 }
 
 bool set_heading(double heading) {
-  if (!(heading > -100000.0 && heading < 100000.0)) return false;
+  if (!(heading >= 0.0 && heading < 360.0)) return false;   // NaN·무한대·범위 밖은 거부 (Linux 쪽 검증과 같은 규칙)
   float wrapped = wrap_360((float)heading);
   noInterrupts();
   pending.heading_deg = wrapped;
@@ -2213,6 +2221,7 @@ void setup() {
   Bridge.provide_safe("read_gps_rx_probe", read_gps_rx_probe);
   Bridge.provide_safe("read_nav",     read_nav);
   Bridge.provide_safe("set_target",   set_target);
+  Bridge.provide_safe("read_heading", read_heading);
   Bridge.provide_safe("set_heading",  set_heading);
   Bridge.provide_safe("set_gps_mock", set_gps_mock);
 #if OLED_USE_SPI && OLED_CHIP == 1309
