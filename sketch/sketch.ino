@@ -112,6 +112,11 @@
 constexpr float BOARD_ACCEL_OFFSET_G[] = {0.0f, 0.0f, 0.0f};
 #endif
 
+// 구조체 미리 선언: Arduino가 자동으로 만드는 함수 선언이 아래 구조체 정의보다 앞에 들어가도 컴파일되게 함
+struct imu_sample;
+struct gps_fix;
+struct nav_snapshot;
+
 // ═════════ 1. 설정: 하드웨어에 맞게 여기만 고치면 됨 ═════════
 
 // 실행 모드
@@ -292,6 +297,14 @@ struct bridge_request {
   bool mock_set;
   bool mock_on;
 };
+
+// 구조체를 쓰는 함수는 직접 선언해 둠 (Arduino 자동 선언을 쓰지 않게)
+bool fetch_imu_data(imu_sample *out);
+void gyro_bias_update(const imu_sample *s, unsigned long now);
+void heading_update(const imu_sample *s);
+gps_fix *gps_active();
+void snapshot_read(nav_snapshot *out);
+bool sample_fresh(const imu_sample *sample);
 
 // OLED 덧씌움 화면 (Linux가 그린 메뉴·QR·한글 안내). Bridge가 받는 버퍼에 조각으로 적고, show 때 표시 버퍼로 복사
 const uint16_t CANVAS_BYTES     = 1024;                // 128×64 / 8 (SSD1309 페이지 형식, oled_buf와 같음)

@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="/home/arduino/ArduinoApps/smart-goggles"
 SKETCH_FILES=(sketch/sketch.ino sketch/sketch.yaml sketch/compass_math.h sketch/gps_nmea.h sketch/touch_input.h sketch/oled_font_ko.h)
-PY_FILES=(main.py config.py navigation.py bridge_interface.py compass_calibration.py
+PY_FILES=(main.py config.py navigation.py bridge_interface.py compass_calibration.py route_guidance.py
           wifi_display.py touch_menu.py oled_canvas.py oled_screens.py web_admin.py web_admin.html qrcodegen.py)
 WITH_WIFI=1
 [ "${1:-}" = "--no-wifi" ] && WITH_WIFI=0
