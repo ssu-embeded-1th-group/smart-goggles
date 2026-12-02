@@ -43,6 +43,24 @@ TARGET_LATITUDE = float(os.environ.get("GOGGLES_TARGET_LAT", 37.4963))
 TARGET_LONGITUDE = float(os.environ.get("GOGGLES_TARGET_LON", 126.9572))
 
 # ==============================================================================
+# 2-1. 경로 안내 (지도 API) 설정
+# ==============================================================================
+# "none"이면 지금처럼 목적지까지 직선 거리·방위로 안내합니다.
+# "naver"이면 네이버 클라우드 플랫폼 Maps Directions 5로 경로를 받아 경로 거리로 안내합니다.
+#   ※ Directions 5는 자동차 경로입니다. 도보 전용 길(캠퍼스 보행로 등)은 경로에 없을 수 있습니다.
+# API 키는 코드나 저장소에 넣지 말고 환경변수로만 주입하세요.
+ROUTE_PROVIDER = os.environ.get("GOGGLES_ROUTE_PROVIDER", "none").strip().lower()
+NAVER_API_KEY_ID = os.environ.get("GOGGLES_NAVER_KEY_ID", "")
+NAVER_API_KEY = os.environ.get("GOGGLES_NAVER_KEY", "")
+NAVER_DIRECTIONS_URL = os.environ.get(
+    "GOGGLES_NAVER_DIRECTIONS_URL", "https://maps.apigw.ntruss.com/map-direction/v1/driving")
+NAVER_ROUTE_OPTION = os.environ.get("GOGGLES_NAVER_ROUTE_OPTION", "traoptimal")
+ROUTE_TIMEOUT_S = 5.0            # 경로 요청 제한 시간 [초]
+ROUTE_LOOKAHEAD_M = 15.0         # 경로 위에서 이만큼 앞의 점을 MCU 안내 목표로 보냄 [m]
+ROUTE_OFF_ROUTE_M = 30.0         # 경로에서 이보다 멀어지면 이탈로 보고 경로를 다시 요청 [m]
+ROUTE_REROUTE_COOLDOWN_S = 30.0  # 경로 재요청 최소 간격 [초] (API 호출량 제한)
+
+# ==============================================================================
 # 3. GPS 수신 방식 설정 [미확정 사항 대응]
 # ==============================================================================
 # 지원 모드:

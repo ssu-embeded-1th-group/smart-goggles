@@ -120,6 +120,22 @@ Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](
 - **한글 화면**: 메뉴·안내·QR 화면은 Linux가 갈무리 글꼴(SIL OFL 1.1, `fonts/`)로 그려 바뀐 부분만 MCU로 보내고(`oled_canvas.py`, `oled_screens.py`), 길안내 화면은 Linux 없이도 동작하도록 MCU가 직접 그립니다(`sketch/oled_font_ko.h`). 펌웨어 문구를 바꾸면 `python3 tools/build_mcu_font.py`를 실행하세요.
 - **보드 배포**: `deploy/deploy.sh` 한 번으로 펌웨어·Python·Wi-Fi 서비스·`app.yaml`(포트 80)을 보냅니다. 보드의 목적지·코스·나침반 보정·CSV·로그는 건드리지 않습니다.
 
+### 3.3 경로 안내 (네이버 지도 API, 작업 중: `feat/route-guidance`)
+
+지금 길안내는 목적지까지의 **직선 거리·방위**를 씁니다. `route_guidance.py`는 네이버 클라우드 플랫폼 **Maps Directions 5**로 경로를 받아, 현재 위치를 경로 위에 투영해 **경로를 따라 남은 거리**와 경로 위 조금 앞의 **안내 목표점**을 계산합니다. 안내 목표점을 MCU `set_target`으로 보내면 MCU의 화살표·진동은 그대로 두고 경로를 따라 안내할 수 있습니다. (메인 루프·관리 화면 연결은 다음 단계)
+
+| 환경 변수 | 설명 |
+| --- | --- |
+| `GOGGLES_ROUTE_PROVIDER` | `none`(기본, 직선 안내) / `naver` |
+| `GOGGLES_NAVER_KEY_ID`, `GOGGLES_NAVER_KEY` | NCP Application의 Client ID / Client Secret. **저장소에 넣지 말 것** |
+| `GOGGLES_NAVER_ROUTE_OPTION` | `traoptimal`(기본), `trafast`, `tracomfort` 등 |
+
+연결 확인 (보드 없이 PC에서도 가능): `python3 tools/route_probe.py [출발위도 출발경도 도착위도 도착경도]` → 경로 거리와 직선 거리를 비교해 출력합니다.
+
+- NCP 콘솔에서 Application을 만들 때 **Directions 5**를 선택해야 합니다. 선택하지 않으면 HTTP 401/403이 납니다.
+- **Directions 5는 자동차 경로**입니다. 캠퍼스 안 보행로처럼 차가 다니지 않는 길은 경로에 없을 수 있고, 출발·도착점이 가까운 도로로 맞춰질 수 있습니다. 도보 경로 API로 바꿀 때는 `fetch_route`에 공급자만 추가하면 됩니다.
+- 경로에서 30 m 넘게 벗어나면 경로를 다시 요청합니다(최소 30초 간격, `config.py`의 `ROUTE_*`).
+
 ---
 
 ## 4. 실행 및 테스트 방법
