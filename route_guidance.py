@@ -2,17 +2,16 @@
 route_guidance.py - 지도 API 경로를 따라가는 길안내 (직선 거리 대신 경로 거리)
 
 지금까지는 목적지까지의 직선 거리·방위로만 안내했습니다. 이 모듈은
-  1. 지도 API(현재 네이버 클라우드 플랫폼 Maps Directions 5)로 출발지→목적지 경로(좌표 목록)를 받고
+  1. TMAP 보행자 경로안내 API로 출발지→목적지 도보 경로(좌표 목록)를 받고
   2. 현재 GPS 위치를 경로 위에 투영해 "경로를 따라 남은 거리"와
   3. 경로 위에서 조금 앞(lookahead)의 점, 즉 지금 향해야 할 안내 목표점을 계산합니다.
 안내 목표점을 MCU set_target으로 보내면, MCU의 화살표·진동은 그대로 두고도 경로를 따라 안내할 수 있습니다.
 
 제약
-  · Directions 5는 자동차 경로입니다. 보행로·캠퍼스 안 길은 경로에 없을 수 있습니다.
-    도보 경로 API로 바꿀 때는 fetch_route에 공급자를 추가하면 되고, 나머지(RouteTracker, RouteGuide)는 그대로 씁니다.
-  · API 키는 환경변수(config.NAVER_API_KEY_ID / NAVER_API_KEY)로만 받습니다.
+  · API 키(appKey)는 환경변수(config.TMAP_APP_KEY)로만 받습니다.
+  · 다른 경로 API로 바꿀 때는 fetch_route에 공급자를 추가하면 되고, 나머지(RouteTracker, RouteGuide)는 그대로 씁니다.
 
-표준 라이브러리만 사용합니다. 좌표는 모두 (위도, 경도) 순서이고, 네이버 API에 보낼 때만 "경도,위도"로 바꿉니다.
+표준 라이브러리만 사용합니다. 좌표는 모두 (위도, 경도) 순서이고, TMAP에 보낼 때만 X=경도, Y=위도로 바꿉니다.
 """
 
 import json
@@ -23,12 +22,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Tuple
 
 LatLon = Tuple[float, float]
 
 EARTH_RADIUS_M = 6371000.0
-NAVER_DEFAULT_URL = "https://maps.apigw.ntruss.com/map-direction/v1/driving"
+TMAP_PEDESTRIAN_URL = "https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1"
 
 
 class RouteError(Exception):
@@ -59,7 +58,7 @@ def _xy(p: LatLon, lat0: float) -> Tuple[float, float]:
 class Route:
     points: List[LatLon]                 # 경로 좌표 (위도, 경도), 출발 → 목적지 순
     api_distance_m: float                # API가 알려 준 전체 거리 [m]
-    api_duration_s: float = 0.0          # API가 알려 준 예상 소요 시간 [초] (자동차 기준)
+    api_duration_s: float = 0.0          # API가 알려 준 예상 소요 시간 [초] (도보 기준)
     provider: str = ""
     cumulative_m: List[float] = field(default_factory=list)   # 각 점까지 경로를 따라 잰 거리 [m]
 
@@ -90,81 +89,91 @@ class Route:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# 네이버 클라우드 플랫폼 Maps Directions 5
-#   GET {url}?start=경도,위도&goal=경도,위도&option=traoptimal
-#   헤더 x-ncp-apigw-api-key-id, x-ncp-apigw-api-key
-#   응답 {"code":0, "route":{"traoptimal":[{"summary":{"distance":m,"duration":ms}, "path":[[경도,위도],...]}]}}
+# TMAP 보행자 경로안내 (SK open API)
+#   POST https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1
+#   헤더 appKey, 본문 JSON {startX: 경도, startY: 위도, endX, endY, startName, endName,
+#                          reqCoordType/resCoordType: "WGS84GEO", searchOption: "0"(추천)}
+#   응답 GeoJSON FeatureCollection
+#     · Point 피처: 출발·회전·도착 지점. 첫 피처 properties에 totalDistance[m], totalTime[s]
+#     · LineString 피처: 지점 사이 도로 구간, coordinates = [[경도, 위도], ...]
+# searchOption: 0 추천, 4 추천+대로우선, 10 최단, 30 최단거리+계단제외
 # ──────────────────────────────────────────────────────────────────────────────
-NAVER_CODE_MESSAGES = {
-    1: "출발지와 도착지가 같습니다.",
-    2: "출발지 또는 도착지가 도로 주변이 아닙니다.",
-    3: "자동차 길찾기 결과를 제공할 수 없습니다.",
-    4: "경유지가 도로 주변이 아닙니다.",
-    5: "요청 경로가 너무 깁니다.",
-}
-
-
-def build_naver_request(start: LatLon, goal: LatLon, key_id: str, key: str,
-                        option: str = "traoptimal", url: str = NAVER_DEFAULT_URL) -> urllib.request.Request:
-    if not key_id or not key:
-        raise RouteError("네이버 API 키가 없습니다. GOGGLES_NAVER_KEY_ID, GOGGLES_NAVER_KEY 환경변수를 설정하세요.")
-    query = urllib.parse.urlencode({
-        "start": f"{start[1]:.7f},{start[0]:.7f}",       # 네이버는 경도,위도 순서
-        "goal": f"{goal[1]:.7f},{goal[0]:.7f}",
-        "option": option,
-    })
-    return urllib.request.Request(f"{url}?{query}", headers={
-        "x-ncp-apigw-api-key-id": key_id,
-        "x-ncp-apigw-api-key": key,
+def build_tmap_request(start: LatLon, goal: LatLon, app_key: str, search_option: str = "0",
+                       url: str = TMAP_PEDESTRIAN_URL) -> urllib.request.Request:
+    if not app_key:
+        raise RouteError("TMAP appKey가 없습니다. GOGGLES_TMAP_APP_KEY 환경변수를 설정하세요.")
+    body = {
+        "startX": f"{start[1]:.7f}", "startY": f"{start[0]:.7f}",      # X = 경도, Y = 위도
+        "endX": f"{goal[1]:.7f}", "endY": f"{goal[0]:.7f}",
+        "reqCoordType": "WGS84GEO", "resCoordType": "WGS84GEO",
+        "startName": urllib.parse.quote("출발"), "endName": urllib.parse.quote("도착"),   # 이름은 URL 인코딩
+        "searchOption": str(search_option),
+    }
+    return urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+        "appKey": app_key, "Content-Type": "application/json", "Accept": "application/json",
     })
 
 
-def parse_naver_response(payload: dict, option: str = "traoptimal") -> Route:
-    code = payload.get("code")
-    if code != 0:
-        message = payload.get("message") or NAVER_CODE_MESSAGES.get(code, "알 수 없는 오류")
-        raise RouteError(f"네이버 길찾기 실패 (code={code}): {message}")
+def parse_tmap_response(payload: dict) -> Route:
     try:
-        best = payload["route"][option][0]
-        path = [(float(p[1]), float(p[0])) for p in best["path"]]    # [경도, 위도] → (위도, 경도)
-        summary = best["summary"]
-        distance = float(summary["distance"])
-        duration = float(summary.get("duration", 0)) / 1000.0
+        features = payload["features"]
+        if not features:
+            raise RouteError("TMAP 응답에 경로가 없습니다.")
+        summary = features[0].get("properties") or {}
+        path: List[LatLon] = []
+        for feature in features:
+            geometry = feature.get("geometry") or {}
+            if geometry.get("type") != "LineString":
+                continue
+            for lon, lat in geometry["coordinates"]:
+                point = (float(lat), float(lon))
+                if not path or path[-1] != point:            # 구간 경계의 겹치는 점만 제거 (순서는 유지)
+                    path.append(point)
+        distance = float(summary.get("totalDistance", 0))
+        duration = float(summary.get("totalTime", 0))
+    except RouteError:
+        raise
     except (KeyError, IndexError, TypeError, ValueError) as exc:
-        raise RouteError(f"네이버 길찾기 응답 형식이 예상과 다릅니다: {exc!r}") from exc
-    return Route(points=path, api_distance_m=distance, api_duration_s=duration, provider="naver")
+        raise RouteError(f"TMAP 응답 형식이 예상과 다릅니다: {exc!r}") from exc
+    if len(path) < 2:
+        raise RouteError("TMAP 응답의 경로 좌표가 2개 미만입니다.")
+    return Route(points=path, api_distance_m=distance, api_duration_s=duration, provider="tmap")
 
 
-def fetch_naver_route(start: LatLon, goal: LatLon, key_id: str, key: str, option: str = "traoptimal",
-                      url: str = NAVER_DEFAULT_URL, timeout: float = 5.0,
-                      opener: Callable = urllib.request.urlopen) -> Route:
-    request = build_naver_request(start, goal, key_id, key, option, url)
+def _tmap_error_message(exc: urllib.error.HTTPError) -> str:
+    try:
+        body = json.loads(exc.read().decode("utf-8"))
+        error = body.get("error") or {}
+        return " ".join(str(x) for x in (error.get("code"), error.get("message")) if x)
+    except Exception:
+        return ""
+
+
+def fetch_tmap_route(start: LatLon, goal: LatLon, app_key: str, search_option: str = "0",
+                     url: str = TMAP_PEDESTRIAN_URL, timeout: float = 5.0,
+                     opener: Callable = urllib.request.urlopen) -> Route:
+    request = build_tmap_request(start, goal, app_key, search_option, url)
     try:
         with opener(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            body = json.loads(exc.read().decode("utf-8"))
-            detail = (body.get("error") or {}).get("message") or body.get("message") or ""
-        except Exception:
-            pass
-        hint = " (API 키 또는 Directions 5 이용 신청을 확인하세요)" if exc.code in (401, 403) else ""
-        raise RouteError(f"네이버 길찾기 HTTP {exc.code}{hint}: {detail}".rstrip(": ")) from exc
+        detail = _tmap_error_message(exc)
+        hint = " (appKey 또는 보행자 경로안내 API 사용 신청을 확인하세요)" if exc.code in (401, 403) else ""
+        hint = " (호출 한도 초과)" if exc.code == 429 else hint
+        raise RouteError(f"TMAP 보행자 경로 HTTP {exc.code}{hint}: {detail}".rstrip(": ")) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise RouteError(f"네이버 길찾기 서버에 연결하지 못함: {exc}") from exc
+        raise RouteError(f"TMAP 서버에 연결하지 못함: {exc}") from exc
     except ValueError as exc:
-        raise RouteError("네이버 길찾기 응답이 JSON이 아닙니다.") from exc
-    return parse_naver_response(payload, option)
+        raise RouteError("TMAP 응답이 JSON이 아닙니다.") from exc
+    return parse_tmap_response(payload)
 
 
 def fetch_route(provider: str, start: LatLon, goal: LatLon, settings) -> Route:
     """설정(config 모듈 또는 같은 이름의 속성을 가진 객체)에 따라 경로를 받음"""
     provider = (provider or "").lower()
-    if provider == "naver":
-        return fetch_naver_route(start, goal, settings.NAVER_API_KEY_ID, settings.NAVER_API_KEY,
-                                 settings.NAVER_ROUTE_OPTION, settings.NAVER_DIRECTIONS_URL,
-                                 settings.ROUTE_TIMEOUT_S)
+    if provider == "tmap":
+        return fetch_tmap_route(start, goal, settings.TMAP_APP_KEY, settings.TMAP_SEARCH_OPTION,
+                                settings.TMAP_PEDESTRIAN_URL, settings.ROUTE_TIMEOUT_S)
     raise RouteError(f"지원하지 않는 경로 공급자: {provider!r}")
 
 

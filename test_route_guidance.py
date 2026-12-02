@@ -1,8 +1,8 @@
 """
 test_route_guidance.py - 지도 API 경로 안내 테스트 (네트워크·API 키 없이 실행)
 
-  1. 네이버 Directions 5 요청 형식 (경도,위도 순서, 인증 헤더)
-  2. 응답 파싱과 오류 코드·HTTP 오류 처리
+  1. TMAP 보행자 경로 요청 형식 (POST JSON, X=경도 Y=위도, appKey 헤더)
+  2. GeoJSON 응답 파싱(LineString 구간 잇기)과 HTTP·네트워크 오류 처리
   3. 경로 위 진행 위치, 남은 경로 거리, 안내 목표점, 경로 이탈
   4. RouteGuide: 경로 요청, 목표점 재전송 조건, 이탈 시 재요청 간격, 목적지 변경
 
@@ -14,7 +14,6 @@ import json
 import types
 import unittest
 import urllib.error
-import urllib.parse
 
 import route_guidance as rg
 
@@ -27,10 +26,21 @@ END = (LAT0 + DLAT, LON0 + DLON)
 PATH = [(LAT0, LON0), (LAT0 + DLAT / 2, LON0), CORNER, (CORNER[0], LON0 + DLON / 2), END]
 
 
-def naver_payload(points=PATH, distance=420, duration=95000, option="traoptimal"):
-    return {"code": 0, "message": "길찾기를 성공하였습니다.",
-            "route": {option: [{"summary": {"distance": distance, "duration": duration},
-                                "path": [[lon, lat] for lat, lon in points]}]}}
+def tmap_payload(points=PATH, distance=420, duration=300):
+    """TMAP 보행자 응답 모양: 출발 Point → LineString 두 구간(모퉁이 좌표 중복) → 도착 Point"""
+    coords = [[lon, lat] for lat, lon in points]
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": coords[0]},
+         "properties": {"totalDistance": distance, "totalTime": duration, "pointType": "SP"}},
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords[:3]},
+         "properties": {"distance": 200}},
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": coords[2]},
+         "properties": {"turnType": 12}},
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords[2:]},
+         "properties": {"distance": 200}},
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": coords[-1]},
+         "properties": {"pointType": "EP"}},
+    ]}
 
 
 class FakeResponse(io.BytesIO):
@@ -41,68 +51,88 @@ class FakeResponse(io.BytesIO):
         return False
 
 
-class NaverClientTest(unittest.TestCase):
-    def test_request_uses_lon_lat_order_and_auth_headers(self):
-        req = rg.build_naver_request((37.5, 127.0), (37.6, 127.1), "id123", "secret456")
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(req.full_url).query)
-        self.assertEqual(query["start"], ["127.0000000,37.5000000"])
-        self.assertEqual(query["goal"], ["127.1000000,37.6000000"])
-        self.assertEqual(query["option"], ["traoptimal"])
-        self.assertEqual(req.get_header("X-ncp-apigw-api-key-id"), "id123")
-        self.assertEqual(req.get_header("X-ncp-apigw-api-key"), "secret456")
+class TmapClientTest(unittest.TestCase):
+    def test_request_is_post_json_with_x_lon_y_lat(self):
+        req = rg.build_tmap_request((37.5, 127.0), (37.6, 127.1), "key123")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.full_url, rg.TMAP_PEDESTRIAN_URL)
+        self.assertEqual(req.get_header("Appkey"), "key123")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual((body["startX"], body["startY"]), ("127.0000000", "37.5000000"))
+        self.assertEqual((body["endX"], body["endY"]), ("127.1000000", "37.6000000"))
+        self.assertEqual(body["reqCoordType"], "WGS84GEO")
+        self.assertEqual(body["resCoordType"], "WGS84GEO")
+        self.assertEqual(body["searchOption"], "0")
+        self.assertTrue(body["startName"] and body["endName"])     # 필수 항목
 
     def test_missing_key_is_error(self):
         with self.assertRaises(rg.RouteError):
-            rg.build_naver_request((37.5, 127.0), (37.6, 127.1), "", "")
+            rg.build_tmap_request((37.5, 127.0), (37.6, 127.1), "")
 
-    def test_parse_success_converts_to_lat_lon(self):
-        route = rg.parse_naver_response(naver_payload())
-        self.assertEqual(route.points[0], (LAT0, LON0))
+    def test_parse_joins_segments_in_order_without_duplicates(self):
+        route = rg.parse_tmap_response(tmap_payload())
+        self.assertEqual(route.points, PATH)                       # 모퉁이 중복 제거, 순서 유지
+        self.assertEqual(route.provider, "tmap")
         self.assertEqual(route.api_distance_m, 420)
-        self.assertAlmostEqual(route.api_duration_s, 95.0)
+        self.assertEqual(route.api_duration_s, 300)
         self.assertAlmostEqual(route.length_m, 400.0, delta=1.0)
 
-    def test_parse_error_code(self):
-        with self.assertRaises(rg.RouteError) as ctx:
-            rg.parse_naver_response({"code": 1, "message": "출발지와 도착지가 동일합니다."})
-        self.assertIn("code=1", str(ctx.exception))
+    def test_parse_no_features(self):
+        with self.assertRaises(rg.RouteError):
+            rg.parse_tmap_response({"type": "FeatureCollection", "features": []})
 
     def test_parse_bad_shape(self):
         with self.assertRaises(rg.RouteError):
-            rg.parse_naver_response({"code": 0, "route": {}})
+            rg.parse_tmap_response({"error": "x"})
+
+    def test_parse_points_only_is_error(self):
+        payload = tmap_payload()
+        payload["features"] = [f for f in payload["features"] if f["geometry"]["type"] == "Point"]
+        with self.assertRaises(rg.RouteError):
+            rg.parse_tmap_response(payload)
 
     def test_fetch_success_with_fake_opener(self):
         seen = {}
 
         def opener(req, timeout):
             seen["url"], seen["timeout"] = req.full_url, timeout
-            return FakeResponse(json.dumps(naver_payload()).encode("utf-8"))
+            return FakeResponse(json.dumps(tmap_payload()).encode("utf-8"))
 
-        route = rg.fetch_naver_route((LAT0, LON0), END, "id", "key", timeout=3.0, opener=opener)
+        route = rg.fetch_tmap_route((LAT0, LON0), END, "key", timeout=3.0, opener=opener)
         self.assertEqual(len(route.points), len(PATH))
         self.assertEqual(seen["timeout"], 3.0)
-        self.assertTrue(seen["url"].startswith(rg.NAVER_DEFAULT_URL))
+        self.assertEqual(seen["url"], rg.TMAP_PEDESTRIAN_URL)
 
-    def test_fetch_http_401_mentions_key(self):
+    def test_fetch_http_403_mentions_key(self):
         def opener(req, timeout):
-            body = io.BytesIO(json.dumps({"error": {"message": "Permission Denied"}}).encode("utf-8"))
-            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, body)
+            body = io.BytesIO(json.dumps({"error": {"id": "403", "code": "INVALID_API_KEY",
+                                                    "message": "Forbidden"}}).encode("utf-8"))
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, body)
 
         with self.assertRaises(rg.RouteError) as ctx:
-            rg.fetch_naver_route((LAT0, LON0), END, "id", "key", opener=opener)
-        self.assertIn("401", str(ctx.exception))
-        self.assertIn("API 키", str(ctx.exception))
+            rg.fetch_tmap_route((LAT0, LON0), END, "key", opener=opener)
+        self.assertIn("403", str(ctx.exception))
+        self.assertIn("appKey", str(ctx.exception))
+        self.assertIn("INVALID_API_KEY", str(ctx.exception))
 
     def test_fetch_network_error(self):
         def opener(req, timeout):
             raise urllib.error.URLError("no network")
 
         with self.assertRaises(rg.RouteError):
-            rg.fetch_naver_route((LAT0, LON0), END, "id", "key", opener=opener)
+            rg.fetch_tmap_route((LAT0, LON0), END, "key", opener=opener)
+
+    def test_fetch_route_dispatches_tmap(self):
+        settings = types.SimpleNamespace(TMAP_APP_KEY="", TMAP_SEARCH_OPTION="0",
+                                         TMAP_PEDESTRIAN_URL=rg.TMAP_PEDESTRIAN_URL, ROUTE_TIMEOUT_S=1)
+        with self.assertRaises(rg.RouteError) as ctx:                # 키 없음 → 요청 전에 실패
+            rg.fetch_route("tmap", (LAT0, LON0), END, settings)
+        self.assertIn("appKey", str(ctx.exception))
 
     def test_fetch_route_unknown_provider(self):
         with self.assertRaises(rg.RouteError):
-            rg.fetch_route("kakao", (LAT0, LON0), END, types.SimpleNamespace())
+            rg.fetch_route("naver", (LAT0, LON0), END, types.SimpleNamespace())
 
 
 class TrackerTest(unittest.TestCase):
@@ -186,7 +216,7 @@ class GuideTest(unittest.TestCase):
 
         def failing(start, goal):
             attempts.append(1)
-            raise rg.RouteError("네이버 길찾기 HTTP 401")
+            raise rg.RouteError("TMAP 보행자 경로 HTTP 401")
 
         guide = self.make(fetch=failing, cooldown_s=30)
         guide.set_goal(*END)
@@ -226,7 +256,7 @@ class GuideTest(unittest.TestCase):
         settings = types.SimpleNamespace(ROUTE_PROVIDER="none", ROUTE_LOOKAHEAD_M=15, ROUTE_OFF_ROUTE_M=30,
                                          ROUTE_REROUTE_COOLDOWN_S=30)
         self.assertFalse(rg.make_guide(settings).enabled)
-        settings.ROUTE_PROVIDER = "naver"
+        settings.ROUTE_PROVIDER = "tmap"
         self.assertTrue(rg.make_guide(settings).enabled)
 
 
