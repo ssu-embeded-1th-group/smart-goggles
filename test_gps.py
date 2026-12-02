@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import unittest
 
+os.environ.setdefault("GOGGLES_ROUTE_PROVIDER", "none")   # tmap_app_key 파일이 있어도 테스트 중 실제 TMAP 호출 안 함
 import navigation
 from bridge_interface import MockBridge
 from main import SmartGogglesController

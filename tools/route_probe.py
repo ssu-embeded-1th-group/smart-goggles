@@ -1,7 +1,8 @@
 """
 route_probe.py - TMAP 보행자 경로안내 연결 확인 (보드 없이 PC나 고글 리눅스에서 실행)
 
-  export GOGGLES_TMAP_APP_KEY=...   # SK open API 콘솔에서 발급한 appKey (TMAP 보행자 경로안내 사용 신청 필요)
+  레포 폴더에 tmap_app_key 파일(키 한 줄)을 두거나 GOGGLES_TMAP_APP_KEY 환경변수 설정
+  (SK open API 콘솔에서 발급한 appKey, TMAP 보행자 경로안내 사용 신청 필요)
   python3 tools/route_probe.py                                  # config 목적지, 숭실대 정문 근처에서 출발
   python3 tools/route_probe.py 37.4963 126.9572 37.4943 126.9575 # 출발 위도 경도 → 도착 위도 경도
 

@@ -24,6 +24,10 @@ for f in "${PY_FILES[@]}"; do adb push "$f" "$APP/python/" >/dev/null; done
 adb shell "mkdir -p $APP/python/fonts"
 adb push fonts/. "$APP/python/fonts/" >/dev/null                 # 한글 OLED 글꼴 (갈무리, SIL OFL 1.1)
 adb push deploy/app.yaml "$APP/app.yaml" >/dev/null
+if [ -f tmap_app_key ]; then                                     # TMAP appKey (저장소에 없는 로컬 파일) → 보드 run/
+  adb push tmap_app_key "$APP/run/tmap_app_key" >/dev/null
+  echo "  TMAP appKey 복사함 (경로 안내 켜짐)"
+fi
 
 if [ "$WITH_WIFI" = 1 ]; then
   echo "▶ Wi-Fi 서비스 설치"

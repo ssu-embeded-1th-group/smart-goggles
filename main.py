@@ -30,6 +30,7 @@ from typing import Optional, Dict, Any, List, Tuple
 # 프로젝트 모듈 임포트
 import config
 import navigation
+import route_guidance
 from compass_calibration import CALIBRATION_PATH, apply_calibration
 from wifi_display import WifiDisplay
 from web_admin import WebAdmin, parse_compass, parse_nav
@@ -77,7 +78,8 @@ class SmartGogglesController:
         csv_file: str = config.CSV_FILE,
         interval: float = config.LOOP_INTERVAL,
         gps_source: str = config.GPS_SOURCE,
-        bridge_instance: Any = Bridge
+        bridge_instance: Any = Bridge,
+        route_guide: Optional[route_guidance.RouteGuide] = None
     ):
         if initial_heading is not None and (
             isinstance(initial_heading, bool)
@@ -110,6 +112,11 @@ class SmartGogglesController:
         self._gps_mode: Optional[str] = None
         self._gps_status_supported: Optional[bool] = None
         self._gps_reminder_at: float = 0.0
+
+        # 경로 안내 (config.ROUTE_PROVIDER가 "none"이면 꺼진 상태로 만들어져 아무것도 하지 않음)
+        self.route = route_guide if route_guide is not None else route_guidance.make_guide(config)
+        self.route_state: str = ""
+        self._waypoint_supported: Optional[bool] = None
 
     GPS_REMINDER_INTERVAL_S = 60.0
 
@@ -340,6 +347,43 @@ class SmartGogglesController:
         """
         return navigation.calculate_angle_error(target_bearing, current_heading)
 
+    def update_route(self, gps: Optional[Tuple[float, float]]) -> Optional["route_guidance.RouteGuide.Result"]:
+        """
+        경로 안내 한 주기: 목적지가 바뀌었으면 경로를 새로 받고, 경로 위 안내 목표점과 남은 경로 거리를 MCU set_waypoint로 보냄.
+        MCU는 화살표·진동을 목표점 쪽으로 돌리고, 도착은 최종 목적지까지의 직선 거리로 판단함.
+        경로가 없거나(요청 중·실패) 보내지 않으면 MCU는 3초 뒤 스스로 목적지 직선 안내로 돌아감.
+        """
+        if self.route is None or not self.route.enabled:
+            return None
+        goal = (float(self.target_lat), float(self.target_lon))
+        if self.route.goal != goal:                       # 관리 화면·코스에서 목적지가 바뀜 → 새 경로
+            self.route.set_goal(*goal)
+            logger.info("경로 안내: 새 목적지 %.6f, %.6f → 경로 요청", goal[0], goal[1])
+        result = self.route.update(gps)
+
+        state = result.state + (f" ({result.message})" if result.message else "")
+        if state != self.route_state:
+            log = logger.warning if result.state == "error" else logger.info
+            log("경로 안내 상태: %s", state)
+            self.route_state = state
+
+        # 안내 중이면 매 주기 보냄 (남은 거리 갱신 + MCU가 경로가 살아 있음을 알게 함)
+        if result.progress is not None and self._waypoint_supported is not False:
+            wp = result.progress.waypoint
+            try:
+                accepted = self.bridge.call("set_waypoint", goal[0], goal[1], float(wp[0]), float(wp[1]),
+                                            float(result.progress.remaining_m))
+                self._waypoint_supported = True
+                if accepted is not True:
+                    logger.debug("MCU가 경로 목표점을 거부함: %r", accepted)
+            except Exception as exc:
+                if self._waypoint_supported is None:         # 처음부터 실패 → 옛 스케치 (set_waypoint 없음)
+                    self._waypoint_supported = False
+                    logger.warning("스케치에 set_waypoint가 없어 경로 안내를 MCU에 보내지 못함 (스케치를 업데이트하세요): %s", exc)
+                else:
+                    logger.debug("set_waypoint 호출 실패: %s", exc)
+        return result
+
     def save_csv(self, row_dict: Dict[str, Any]) -> bool:
         """
         팀 표준 규격(CSV_HEADERS)에 맞추어 team.csv에 행을 추가합니다.
@@ -423,6 +467,16 @@ class SmartGogglesController:
                 logger.debug("GPS 링크 감시 실패: %s", exc)
             sensor_data = self.read_sensor()
             gps_data = self.read_gps()
+
+            # 1-1. 경로 안내 (실패해도 센서 기록은 계속)
+            try:
+                route_result = self.update_route(gps_data)
+                if route_result is not None:
+                    record["route_state"] = route_result.state
+                    if route_result.progress is not None:
+                        record["route_remaining_m"] = round(route_result.progress.remaining_m, 1)
+            except Exception as exc:
+                logger.warning("경로 안내 처리 실패: %s", exc)
 
             # 2. 데이터 유효성 검사
             is_valid, val_err = self.validate_data(sensor_data, gps_data)
@@ -590,6 +644,8 @@ def main(max_iterations: Optional[int] = None):
     logger.info(f"목표 좌표: Lat {config.TARGET_LATITUDE}, Lon {config.TARGET_LONGITUDE}")
     logger.info(f"초기 Heading: {config.INITIAL_HEADING} (MCU에 기준이 없을 때만 한 번 전달)")
     logger.info(f"GPS 모드: {config.GPS_SOURCE}")
+    logger.info(f"경로 안내: {config.ROUTE_PROVIDER}" + ("" if config.ROUTE_PROVIDER == "none" else
+                f" (appKey {'있음' if config.TMAP_APP_KEY else '없음 → GOGGLES_TMAP_APP_KEY 설정 필요'})"))
     logger.info("==========================================")
 
     compass_pending = HAS_REAL_ARDUINO_ENV and CALIBRATION_PATH.exists()
