@@ -60,7 +60,14 @@
  *   read_nav()           → String : "ms,state,turn,error,heading,bearing,dist,lat,lon,sats,mock,cal"
  *                                    state = IMU_ERR | CAL | NO_FIX | NO_HEADING | GUIDE | ARRIVED
  *                                    turn  = 0 직진, ±1 조금, ±2 크게 (−왼쪽 +오른쪽), 3 뒤로 / 모르는 값은 빈칸
- *   set_target(lat, lon) → bool   : 목적지 변경
+ *   set_target(lat, lon) → bool   : 목적지 변경 (경로 안내 중이었으면 경로 목표점은 버림)
+ *   set_waypoint(goal_lat, goal_lon, wp_lat, wp_lon, remaining_m) → bool
+ *                                    : 경로 안내 (Linux가 TMAP 도보 경로에서 계산해 0.5초마다 보냄)
+ *                                    · 화살표·진동은 경로 위 목표점(wp)을 향함
+ *                                    · 화면·read_nav의 거리는 경로를 따라 남은 거리(remaining_m)
+ *                                    · 도착 판정은 지금처럼 최종 목적지(set_target)까지의 직선 거리로 함
+ *                                    · goal이 지금 목적지와 다르면 무시 (목적지가 막 바뀐 경우)
+ *                                    · ROUTE_STALE_MS 동안 새 값이 없으면 목적지 직선 안내로 돌아감
  *   read_heading()       → float  : 길안내에 쓰는 heading (진북 기준 시계방향, 0 이상 360 미만) / 기준 없음 -999
  *                                    자이로 적분 + 나침반(보정 시) + GPS 진행 방향을 합친 값. Linux는 이 값만 씀
  *   set_heading(deg)     → bool   : 지금 바라보는 방향을 직접 지정 (0=북, 90=동, 0 이상 360 미만)
@@ -104,6 +111,11 @@
 #else
 constexpr float BOARD_ACCEL_OFFSET_G[] = {0.0f, 0.0f, 0.0f};
 #endif
+
+// 구조체 미리 선언: Arduino가 자동으로 만드는 함수 선언이 아래 구조체 정의보다 앞에 들어가도 컴파일되게 함
+struct imu_sample;
+struct gps_fix;
+struct nav_snapshot;
 
 // ═════════ 1. 설정: 하드웨어에 맞게 여기만 고치면 됨 ═════════
 
@@ -187,6 +199,8 @@ const unsigned long TURN_HOLD_MS        = 300;      // 이탈이 이 시간 이�
 const unsigned long TURN_RELEASE_MS     = 100;      // 방향을 바로잡았을 때는 빨리 해제
 const float ARRIVE_RADIUS_M             = 10.0f;    // 목적지에서 이 거리 안이면 도착
 const float ARRIVE_EXIT_M               = 15.0f;    // 도착한 뒤 이 거리보다 멀어지면 다시 안내
+const unsigned long ROUTE_STALE_MS      = 3000;     // 경로 목표점(set_waypoint)이 이 시간 동안 안 오면 직선 안내로 복귀
+const double ROUTE_GOAL_MATCH_DEG       = 0.00001;  // set_waypoint의 goal이 목적지와 같다고 볼 오차 (약 1m)
 const unsigned long GPS_TIMEOUT_MS      = 3000;     // 이 시간 동안 새 위치가 없으면 "GPS 없음"
 const unsigned long GPS_LINK_TIMEOUT_MS = 3000;     // 이 시간 동안 바이트/문장이 없으면 링크 끊김 (모듈은 1초마다 출력)
 const uint8_t GPS_MIN_SATS              = 4;        // 길안내에 쓸 최소 사용 위성 수 (3D fix 최소 조건)
@@ -274,11 +288,23 @@ struct nav_snapshot {
 struct bridge_request {
   bool target_set;
   double target_lat, target_lon;
+  bool waypoint_set;
+  double goal_lat, goal_lon;             // 이 경로가 어느 목적지의 경로인지 (목적지가 바뀐 직후의 옛 경로를 거르기 위함)
+  double waypoint_lat, waypoint_lon;
+  float remaining_m;
   bool heading_set;
   float heading_deg;
   bool mock_set;
   bool mock_on;
 };
+
+// 구조체를 쓰는 함수는 직접 선언해 둠 (Arduino 자동 선언을 쓰지 않게)
+bool fetch_imu_data(imu_sample *out);
+void gyro_bias_update(const imu_sample *s, unsigned long now);
+void heading_update(const imu_sample *s);
+gps_fix *gps_active();
+void snapshot_read(nav_snapshot *out);
+bool sample_fresh(const imu_sample *sample);
 
 // OLED 덧씌움 화면 (Linux가 그린 메뉴·QR·한글 안내). Bridge가 받는 버퍼에 조각으로 적고, show 때 표시 버퍼로 복사
 const uint16_t CANVAS_BYTES     = 1024;                // 128×64 / 8 (SSD1309 페이지 형식, oled_buf와 같음)
@@ -478,8 +504,14 @@ double target_lat = TARGET_LAT;
 double target_lon = TARGET_LON;
 uint8_t nav_state = NAV_IMU_ERROR;
 bool nav_geo_ok = false;                 // 거리·방위각을 계산했는지
-float nav_distance_m = 0.0f;             // 목적지까지 거리 [m]
-float nav_bearing_deg = 0.0f;            // 목적지 방위각 [°]
+float nav_distance_m = 0.0f;             // 화면·read_nav에 보여 줄 남은 거리 [m] (경로 안내 중이면 경로 거리)
+float nav_bearing_deg = 0.0f;            // 화살표가 가리킬 방위각 [°] (경로 안내 중이면 경로 목표점 방향)
+float goal_distance_m = 0.0f;            // 최종 목적지까지 직선 거리 [m] (도착 판정용)
+// 경로 안내 (Linux가 set_waypoint로 보냄)
+bool route_active = false;
+double waypoint_lat = 0.0, waypoint_lon = 0.0;
+float route_remaining_m = 0.0f;
+unsigned long route_update_ms = 0;
 float nav_error_deg = 0.0f;              // bearing − heading, −180~+180 (+: 오른쪽으로 돌기)
 bool arrived = false;
 uint8_t turn_level = 0;                  // 0 직진, 1 조금, 2 크게, 3 뒤로 (확정된 판단)
@@ -1162,22 +1194,36 @@ void motor_select(unsigned long now) {
 }
 
 // ═════════ 11. 길안내 판단 ═════════
-// 현재 위치에서 목적지까지의 거리와 방위각 (리눅스 navigation.py와 같은 공식)
-void nav_compute_geometry(double lat, double lon) {
+// 두 지점 사이의 거리 [m]와 방위각 [°] (리눅스 navigation.py와 같은 공식)
+void geo_distance_bearing(double lat, double lon, double to_lat, double to_lon, float *distance_m, float *bearing_deg) {
   double phi_a = lat * RAD_PER_DEG;
-  double phi_b = target_lat * RAD_PER_DEG;
+  double phi_b = to_lat * RAD_PER_DEG;
   double d_phi = phi_b - phi_a;
-  double d_lambda = (target_lon - lon) * RAD_PER_DEG;
+  double d_lambda = (to_lon - lon) * RAD_PER_DEG;
 
   double sin_phi = sin(d_phi / 2.0);
   double sin_lambda = sin(d_lambda / 2.0);
   double a = sin_phi * sin_phi + cos(phi_a) * cos(phi_b) * sin_lambda * sin_lambda;
   if (a > 1.0) a = 1.0;
-  nav_distance_m = (float)(2.0 * EARTH_RADIUS_M * atan2(sqrt(a), sqrt(1.0 - a)));
+  *distance_m = (float)(2.0 * EARTH_RADIUS_M * atan2(sqrt(a), sqrt(1.0 - a)));
 
   double east = sin(d_lambda) * cos(phi_b);
   double north = cos(phi_a) * sin(phi_b) - sin(phi_a) * cos(phi_b) * cos(d_lambda);
-  nav_bearing_deg = wrap_360((float)(atan2(east, north) / RAD_PER_DEG));
+  *bearing_deg = wrap_360((float)(atan2(east, north) / RAD_PER_DEG));
+}
+
+// 현재 위치 기준: 최종 목적지까지 직선 거리(도착 판정), 화살표 방향과 화면 거리(경로 안내 중이면 경로 기준)
+void nav_compute_geometry(double lat, double lon) {
+  float goal_bearing_deg;
+  geo_distance_bearing(lat, lon, target_lat, target_lon, &goal_distance_m, &goal_bearing_deg);
+  if (route_active) {
+    float waypoint_distance_m;
+    geo_distance_bearing(lat, lon, waypoint_lat, waypoint_lon, &waypoint_distance_m, &nav_bearing_deg);
+    nav_distance_m = route_remaining_m;
+  } else {
+    nav_bearing_deg = goal_bearing_deg;
+    nav_distance_m = goal_distance_m;
+  }
   nav_geo_ok = true;
 }
 
@@ -1248,6 +1294,10 @@ void gps_lost_alert_tick(uint8_t state, unsigned long now) {
 
 // 0.1초마다: 상태 결정 → 거리·방위각 → 이탈 판단
 void nav_tick(unsigned long now) {
+  if (route_active && now - route_update_ms > ROUTE_STALE_MS) {
+    route_active = false;                          // Linux가 경로를 못 보내고 있음 (경로 요청 실패·앱 멈춤) → 직선 안내
+    Monitor.print("route: waypoint lost -> straight guidance to the destination\n");
+  }
   gps_fix *fix = gps_active();
   uint8_t state;
   if (!imu_latest.valid) {
@@ -1260,8 +1310,8 @@ void nav_tick(unsigned long now) {
     arrived = false;
   } else {
     nav_compute_geometry(fix->lat, fix->lon);
-    if (!arrived && nav_distance_m <= ARRIVE_RADIUS_M) arrived = true;
-    else if (arrived && nav_distance_m > ARRIVE_EXIT_M) arrived = false;
+    if (!arrived && goal_distance_m <= ARRIVE_RADIUS_M) arrived = true;        // 도착은 최종 목적지 직선 거리로만 판단
+    else if (arrived && goal_distance_m > ARRIVE_EXIT_M) arrived = false;
     if (arrived) state = NAV_ARRIVED;
     else if (!heading_ok) state = NAV_NO_HEADING;
     else state = NAV_GUIDE;
@@ -1950,6 +2000,7 @@ bool bridge_apply_requests(unsigned long now) {
   noInterrupts();
   bridge_request request = pending;
   pending.target_set = false;
+  pending.waypoint_set = false;
   pending.heading_set = false;
   pending.mock_set = false;
   interrupts();
@@ -1973,7 +2024,19 @@ bool bridge_apply_requests(unsigned long now) {
     target_lat = request.target_lat;
     target_lon = request.target_lon;
     arrived = false;                               // 새 목적지 → 도착 판정 다시
+    route_active = false;                          // 옛 목적지의 경로는 버림 (새 경로가 오면 다시 켜짐)
     applied = true;
+  }
+  if (request.waypoint_set) {
+    if (fabs(request.goal_lat - target_lat) <= ROUTE_GOAL_MATCH_DEG && fabs(request.goal_lon - target_lon) <= ROUTE_GOAL_MATCH_DEG) {
+      if (!route_active) Monitor.print("route: following the route from Linux\n");
+      route_active = true;
+      waypoint_lat = request.waypoint_lat;
+      waypoint_lon = request.waypoint_lon;
+      route_remaining_m = request.remaining_m;
+      route_update_ms = now;
+      applied = true;
+    }                                              // 다르면: 목적지가 막 바뀌어 옛 경로가 온 것 → 무시
   }
   if (request.mock_set) {
     gps_auto = false;                              // 리눅스가 정하면 그 값으로 고정 (자동 전환 끝)
@@ -2330,6 +2393,21 @@ bool set_target(double lat, double lon) {
   return true;
 }
 
+bool set_waypoint(double goal_lat, double goal_lon, double wp_lat, double wp_lon, double remaining_m) {
+  if (!(goal_lat >= -90.0 && goal_lat <= 90.0 && goal_lon >= -180.0 && goal_lon <= 180.0)) return false;
+  if (!(wp_lat >= -90.0 && wp_lat <= 90.0 && wp_lon >= -180.0 && wp_lon <= 180.0)) return false;
+  if (!(remaining_m >= 0.0 && remaining_m <= 100000.0)) return false;      // NaN·음수·100km 초과는 거부
+  noInterrupts();
+  pending.goal_lat = goal_lat;
+  pending.goal_lon = goal_lon;
+  pending.waypoint_lat = wp_lat;
+  pending.waypoint_lon = wp_lon;
+  pending.remaining_m = (float)remaining_m;
+  pending.waypoint_set = true;
+  interrupts();
+  return true;
+}
+
 bool set_heading(double heading) {
   if (!(heading >= 0.0 && heading < 360.0)) return false;   // NaN·무한대·범위 밖은 거부 (Linux 쪽 검증과 같은 규칙)
   float wrapped = wrap_360((float)heading);
@@ -2369,6 +2447,7 @@ void print_status(unsigned long now) {
   if (nav_geo_ok) p = put_angle(p, nav_bearing_deg);
   p = put_str(p, " dist=");
   if (nav_geo_ok) p = put_fixed(p, nav_distance_m, 1);
+  p = put_str(p, route_active ? " route=ON" : " route=OFF");
   p = put_str(p, " gps=");
   p = put_str(p, gps_use_mock ? "MOCK" : GPS_LINK_NAME[gps_link]);
   p = put_str(p, " sats=");
@@ -2483,6 +2562,7 @@ void setup() {
   Bridge.provide_safe("read_gps_rx_probe", read_gps_rx_probe);
   Bridge.provide_safe("read_nav",     read_nav);
   Bridge.provide_safe("set_target",   set_target);
+  Bridge.provide_safe("set_waypoint", set_waypoint);
   Bridge.provide_safe("read_heading", read_heading);
   Bridge.provide_safe("set_heading",  set_heading);
   Bridge.provide_safe("set_gps_mock", set_gps_mock);

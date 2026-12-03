@@ -8,7 +8,7 @@ route_guidance.py - 지도 API 경로를 따라가는 길안내 (직선 거리 �
 안내 목표점을 MCU set_target으로 보내면, MCU의 화살표·진동은 그대로 두고도 경로를 따라 안내할 수 있습니다.
 
 제약
-  · API 키(appKey)는 환경변수(config.TMAP_APP_KEY)로만 받습니다.
+  · API 키(appKey)는 코드에 넣지 않고 환경변수나 저장소 밖 파일(tmap_app_key)로만 받습니다 (config.TMAP_APP_KEY).
   · 다른 경로 API로 바꿀 때는 fetch_route에 공급자를 추가하면 되고, 나머지(RouteTracker, RouteGuide)는 그대로 씁니다.
 
 표준 라이브러리만 사용합니다. 좌표는 모두 (위도, 경도) 순서이고, TMAP에 보낼 때만 X=경도, Y=위도로 바꿉니다.
@@ -101,7 +101,7 @@ class Route:
 def build_tmap_request(start: LatLon, goal: LatLon, app_key: str, search_option: str = "0",
                        url: str = TMAP_PEDESTRIAN_URL) -> urllib.request.Request:
     if not app_key:
-        raise RouteError("TMAP appKey가 없습니다. GOGGLES_TMAP_APP_KEY 환경변수를 설정하세요.")
+        raise RouteError("TMAP appKey가 없습니다. 레포 폴더(보드는 run/)에 tmap_app_key 파일을 두거나 GOGGLES_TMAP_APP_KEY를 설정하세요.")
     body = {
         "startX": f"{start[1]:.7f}", "startY": f"{start[0]:.7f}",      # X = 경도, Y = 위도
         "endX": f"{goal[1]:.7f}", "endY": f"{goal[0]:.7f}",

@@ -48,8 +48,30 @@ TARGET_LONGITUDE = float(os.environ.get("GOGGLES_TARGET_LON", 126.9572))
 # "none"이면 지금처럼 목적지까지 직선 거리·방위로 안내합니다.
 # "tmap"이면 TMAP 보행자 경로안내 API(SK open API)로 도보 경로를 받아 경로 거리로 안내합니다.
 # API 키(appKey)는 코드나 저장소에 넣지 말고 환경변수로만 주입하세요.
-ROUTE_PROVIDER = os.environ.get("GOGGLES_ROUTE_PROVIDER", "none").strip().lower()
-TMAP_APP_KEY = os.environ.get("GOGGLES_TMAP_APP_KEY", "")
+# appKey 찾는 순서: 환경변수 GOGGLES_TMAP_APP_KEY → 보드 run/tmap_app_key → 이 폴더의 tmap_app_key
+#   tmap_app_key 파일은 키 한 줄만 적은 텍스트 파일이며 .gitignore에 있어 저장소에 올라가지 않음
+#   (PC: 레포 폴더에 두면 route_probe·deploy.sh가 씀 / 보드: deploy.sh가 run/에 복사)
+TMAP_KEY_FILE_NAME = "tmap_app_key"
+
+
+def _read_tmap_key() -> str:
+    key = os.environ.get("GOGGLES_TMAP_APP_KEY", "").strip()
+    if key:
+        return key
+    for folder in (RUN_DIR, BASE_DIR):
+        try:
+            with open(os.path.join(folder, TMAP_KEY_FILE_NAME), encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError:
+            continue
+        if key:
+            return key
+    return ""
+
+
+TMAP_APP_KEY = _read_tmap_key()
+# 키가 있으면 TMAP 경로 안내를 기본으로 켬. 끄려면 GOGGLES_ROUTE_PROVIDER=none
+ROUTE_PROVIDER = os.environ.get("GOGGLES_ROUTE_PROVIDER", "tmap" if TMAP_APP_KEY else "none").strip().lower()
 TMAP_PEDESTRIAN_URL = os.environ.get(
     "GOGGLES_TMAP_URL", "https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1")
 # 0 추천, 4 추천+대로우선, 10 최단, 30 최단거리+계단제외

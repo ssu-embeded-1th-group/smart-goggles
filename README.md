@@ -21,6 +21,7 @@ inu_log.csv 파일과 simulate.py 는 테스트용 파일입니다. 실제로 �
    - `Bridge.call("read_pitch")`: 앞뒤 기울기(pitch) 수신 (실패 시 -999 → 오류로 기록)
    - `Bridge.call("read_heading")`: MCU가 계산한 진북 기준 시계방향 방위각 (0 이상 360 미만, 기준 없음은 -999)
    - `Bridge.call("set_heading", heading)`: 현재 바라보는 방위각을 MCU에 기준으로 설정 (bool 성공 응답)
+   - `Bridge.call("set_waypoint", goal_lat, goal_lon, wp_lat, wp_lon, remaining_m)`: 경로 안내 중 경로 위 안내 목표점과 남은 경로 거리 전달 (0.5초마다, bool 성공 응답, 3.3 참고)
    - `Bridge.call("read_gps")`: 길안내에 쓸 수 있는 GPS 위치 (`"lat,lon"`, 없으면 `""`)
    - `Bridge.call("read_gps_status")`: GPS 링크 상태·품질 (`docs/hardware/wiring_guide.md` 참고)
 2. **목표 방위각(Target Bearing) 계산**:
@@ -120,14 +121,21 @@ Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](
 - **한글 화면**: 메뉴·안내·QR 화면은 Linux가 갈무리 글꼴(SIL OFL 1.1, `fonts/`)로 그려 바뀐 부분만 MCU로 보내고(`oled_canvas.py`, `oled_screens.py`), 길안내 화면은 Linux 없이도 동작하도록 MCU가 직접 그립니다(`sketch/oled_font_ko.h`). 펌웨어 문구를 바꾸면 `python3 tools/build_mcu_font.py`를 실행하세요.
 - **보드 배포**: `deploy/deploy.sh` 한 번으로 펌웨어·Python·Wi-Fi 서비스·`app.yaml`(포트 80)을 보냅니다. 보드의 목적지·코스·나침반 보정·CSV·로그는 건드리지 않습니다.
 
-### 3.3 경로 안내 (TMAP 보행자 경로 API, 작업 중: `feat/route-guidance`)
+### 3.3 경로 안내 (TMAP 보행자 경로 API)
 
-지금 길안내는 목적지까지의 **직선 거리·방위**를 씁니다. `route_guidance.py`는 **TMAP 보행자 경로안내 API**(SK open API)로 도보 경로를 받아, 현재 위치를 경로 위에 투영해 **경로를 따라 남은 거리**와 경로 위 조금 앞의 **안내 목표점**을 계산합니다. 안내 목표점을 MCU `set_target`으로 보내면 MCU의 화살표·진동은 그대로 두고 경로를 따라 안내할 수 있습니다. (메인 루프·관리 화면 연결은 다음 단계)
+`GOGGLES_ROUTE_PROVIDER=none`(기본)이면 지금처럼 목적지까지 **직선 거리·방위**로 안내합니다. `tmap`이면 `route_guidance.py`가 **TMAP 보행자 경로안내 API**(SK open API)로 도보 경로를 받아, 현재 위치를 경로 위에 투영해 **경로를 따라 남은 거리**와 경로 위 15 m 앞의 **안내 목표점**을 계산합니다.
+
+연결 방식 (`main.py`의 `update_route`, 스케치의 `set_waypoint`)
+- `main.py`가 0.5초마다 `set_waypoint(목적지, 안내 목표점, 남은 경로 거리)`를 MCU로 보냅니다. MCU는 화살표·진동을 안내 목표점 쪽으로 돌리고, 화면·`read_nav`의 거리는 남은 경로 거리를 보여 줍니다.
+- **도착 판정은 최종 목적지(`set_target`)까지의 직선 거리**로만 합니다. 안내 목표점을 `set_target`으로 보내면 목표점에 다가갈 때마다 "도착"이 떠서 쓰면 안 됩니다 (시뮬레이션: L자 340 m 경로에서 가는 도중 46번).
+- 관리 화면·코스에서 목적지를 바꾸면(`web_admin.set_target` → 컨트롤러 목적지) 다음 주기에 경로를 새로 받습니다. 목적지가 막 바뀐 직후 옛 경로의 목표점이 도착하면 MCU가 목적지가 다르다며 무시합니다.
+- 경로 요청이 실패하거나 앱이 멈춰 `set_waypoint`가 3초(`ROUTE_STALE_MS`) 동안 오지 않으면 MCU는 스스로 목적지 직선 안내로 돌아갑니다.
+- `set_waypoint`가 없는 옛 스케치면 경고를 한 번 남기고 직선 안내로 계속합니다 (스케치를 업로드하세요).
 
 | 환경 변수 | 설명 |
 | --- | --- |
-| `GOGGLES_ROUTE_PROVIDER` | `none`(기본, 직선 안내) / `tmap` |
-| `GOGGLES_TMAP_APP_KEY` | SK open API 콘솔에서 발급한 appKey. **저장소에 넣지 말 것** |
+| `GOGGLES_ROUTE_PROVIDER` | `tmap` / `none`(직선 안내). 설정하지 않으면 appKey가 있을 때 `tmap`, 없으면 `none` |
+| `GOGGLES_TMAP_APP_KEY` | SK open API 콘솔에서 발급한 appKey. 대신 **`tmap_app_key` 파일**(키 한 줄)을 레포 폴더에 두면 됨: `.gitignore`에 있어 커밋되지 않고, `deploy/deploy.sh`가 보드 `run/`에 복사함. **키를 코드·저장소·채팅방에 넣지 말 것** |
 | `GOGGLES_TMAP_SEARCH_OPTION` | `0` 추천(기본), `4` 추천+대로우선, `10` 최단, `30` 최단거리+계단제외 |
 
 연결 확인 (보드 없이 PC에서도 가능): `python3 tools/route_probe.py [출발위도 출발경도 도착위도 도착경도]` → 경로 거리와 직선 거리를 비교해 출력합니다.
@@ -144,7 +152,7 @@ Bridge 호출과 `provide_safe`의 실행 방식은 [Arduino 공식 Bridge API](
 하드웨어 연결 없이 센서/GPS 기능, MCU 방향 수신·초기화·실패/복구 시나리오를 검증할 수 있습니다.
 
 ```bash
-python3 -m unittest          # test_smart_goggles + test_gps (C++ 컴파일러가 있으면 gps_nmea.h 테스트도 실행)
+python3 -m unittest          # test_smart_goggles + test_gps + test_route_guidance + test_route_connect (C++ 컴파일러가 있으면 gps_nmea.h 테스트도 실행)
 ```
 
 ### 4.1.1 보드에서 GPS 자가진단 (USB + adb)
