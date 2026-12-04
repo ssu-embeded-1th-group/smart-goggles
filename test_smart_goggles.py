@@ -25,6 +25,7 @@ import unittest
 from unittest.mock import patch
 
 # 프로젝트 모듈 임포트
+os.environ.setdefault("GOGGLES_ROUTE_PROVIDER", "none")   # tmap_app_key 파일이 있어도 테스트 중 실제 TMAP 호출 안 함
 import config
 import navigation
 from bridge_interface import MockBridge

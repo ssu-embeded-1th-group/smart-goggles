@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="/home/arduino/ArduinoApps/smart-goggles"
 SKETCH_FILES=(sketch/sketch.ino sketch/sketch.yaml sketch/compass_math.h sketch/gps_nmea.h sketch/touch_input.h sketch/oled_font_ko.h)
-PY_FILES=(main.py config.py navigation.py bridge_interface.py compass_calibration.py
+PY_FILES=(main.py config.py navigation.py bridge_interface.py compass_calibration.py route_guidance.py
           wifi_display.py touch_menu.py oled_canvas.py oled_screens.py web_admin.py web_admin.html qrcodegen.py)
 WITH_WIFI=1
 [ "${1:-}" = "--no-wifi" ] && WITH_WIFI=0
@@ -24,6 +24,10 @@ for f in "${PY_FILES[@]}"; do adb push "$f" "$APP/python/" >/dev/null; done
 adb shell "mkdir -p $APP/python/fonts"
 adb push fonts/. "$APP/python/fonts/" >/dev/null                 # 한글 OLED 글꼴 (갈무리, SIL OFL 1.1)
 adb push deploy/app.yaml "$APP/app.yaml" >/dev/null
+if [ -f tmap_app_key ]; then                                     # TMAP appKey (저장소에 없는 로컬 파일) → 보드 run/
+  adb push tmap_app_key "$APP/run/tmap_app_key" >/dev/null
+  echo "  TMAP appKey 복사함 (경로 안내 켜짐)"
+fi
 
 if [ "$WITH_WIFI" = 1 ]; then
   echo "▶ Wi-Fi 서비스 설치"

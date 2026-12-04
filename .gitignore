@@ -8,3 +8,4 @@ venv/
 .DS_Store
 run/
 compass_calibration.json
+tmap_app_key
